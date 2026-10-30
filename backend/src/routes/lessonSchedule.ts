@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { db } from '../config/firebase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { account } from './profile.js';
-import { contractLessons, vietnamToday } from '../domain/lessonSchedule.js';
+import { contractLessons, isScheduleVisibleLesson, vietnamToday } from '../domain/lessonSchedule.js';
 export const lessonScheduleRouter = Router();
 lessonScheduleRouter.use(requireAuth);
 lessonScheduleRouter.get('/', async (req, res) => {
@@ -14,7 +14,7 @@ lessonScheduleRouter.get('/', async (req, res) => {
     .where(user.role === 'tutor' ? 'tutorId' : 'userId', '==', uid)
     .get();
   const lessons = snapshot.docs
-    .flatMap(d => contractLessons(d.id, d.data(), now))
+    .flatMap(d => contractLessons(d.id, d.data(), now).filter(isScheduleVisibleLesson))
     .sort(
       (a, b) =>
         `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`) ||
@@ -41,7 +41,7 @@ lessonScheduleRouter.get('/:contractId/:index', async (req, res) => {
   const lesson = contractLessons(String(req.params.contractId), data)[
     Number(index)
   ];
-  if (!lesson)
+  if (!lesson || !isScheduleVisibleLesson(lesson))
     return res.status(404).json({ message: 'Không tìm thấy buổi học.' });
   res.json({ lesson, role: user.role });
 });

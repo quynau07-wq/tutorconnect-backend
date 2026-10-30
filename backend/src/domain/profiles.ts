@@ -11,7 +11,7 @@ export type TutorDraft = {
   experienceYears: string; experienceLevel: string; experience: string; teachingMethod: string; achievements: string;
   teachingModes: string[]; teachingAreas: string; travelRadius: string;
   priceUnit: string; onlinePrice: string; offlinePrice: string;
-  availability: ScheduleSlot[]; title: string; bio: string; strengths: string; certificates: Certificate[];
+  availabilityStartDate: string; availability: ScheduleSlot[]; title: string; bio: string; strengths: string; certificates: Certificate[];
 };
 export type Verification = {front: string; back: string; portrait: string};
 export const emptyTutorDraft = (): TutorDraft => ({
@@ -19,7 +19,7 @@ export const emptyTutorDraft = (): TutorDraft => ({
   university: '', major: '', educationLevel: '', startYear: '', graduationYear: '', educationStatus: '',
   subjects: [], grades: [], levels: [], experienceYears: '', experienceLevel: '', experience: '', teachingMethod: '', achievements: '',
   teachingModes: [], teachingAreas: '', travelRadius: '5', priceUnit: 'HOUR', onlinePrice: '', offlinePrice: '',
-  availability: [], title: '', bio: '', strengths: '', certificates: [],
+  availabilityStartDate: '', availability: [], title: '', bio: '', strengths: '', certificates: [],
 });
 export const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 export const validateTutor = (draft: TutorDraft, verification: Verification, step?: number): string | null => {
@@ -34,9 +34,41 @@ export const validateTutor = (draft: TutorDraft, verification: Verification, ste
   if (check(5) && !['HOUR', 'SESSION'].includes(draft.priceUnit)) return 'Đơn vị học phí không hợp lệ.';
   if (check(4) && (!draft.teachingModes.length || (offline && (!draft.teachingAreas.trim() || !['3', '5', '10', '20'].includes(draft.travelRadius))))) return 'Vui lòng chọn hình thức và khu vực giảng dạy trực tiếp.';
   if (check(5)) for (const price of [draft.teachingModes.includes('ONLINE') ? draft.onlinePrice : '0', offline ? draft.offlinePrice : '0']) if (!/^\d+$/.test(price) || !Number.isSafeInteger(Number(price))) return 'Học phí phải là số không âm, không được để trống.';
-  if (check(6)) { const error = validateSchedule(draft.availability); if (error) return error; }
+  if (check(6)) {
+    if (!validDate(draft.availabilityStartDate) || draft.availabilityStartDate < new Date().toISOString().slice(0, 10)) return 'Vui lòng chọn ngày bắt đầu nhận dạy từ hôm nay trở đi.';
+    const error = validateSchedule(draft.availability); if (error) return error;
+  }
   if (check(7) && (!draft.title.trim() || !draft.bio.trim() || !draft.teachingMethod.trim() || !draft.strengths.trim())) return 'Vui lòng hoàn thiện tiêu đề, giới thiệu, phương pháp và điểm mạnh.';
   if (check(8) && draft.certificates.some(c => !c.name.trim() || !c.issuer.trim() || !c.image || !validDate(c.issuedAt) || c.issuedAt > new Date().toISOString().slice(0, 10) || (c.expiresAt && (!validDate(c.expiresAt) || c.expiresAt < c.issuedAt)))) return 'Vui lòng kiểm tra tên, đơn vị cấp, ngày và ảnh chứng chỉ.';
   if (check(9) && (!verification.front || !verification.back || !verification.portrait)) return 'Vui lòng thêm CCCD hai mặt và ảnh chân dung để xác minh.';
   return null;
+};
+
+const validateSteps = (draft: TutorDraft, verification: Verification, steps: number[], step?: number) => {
+  const selected = step === undefined ? steps : steps.includes(step) ? [step] : [];
+  for (const current of selected) {
+    const issue = validateTutor(draft, verification, current);
+    if (issue) return issue;
+  }
+  return null;
+};
+
+/** Minimum profile and identity details reviewed before account approval. */
+export const validateTutorForReview = (draft: TutorDraft, verification: Verification, step?: number) => {
+  const issue = validateSteps(draft, verification, [0, 1, 2, 9], step);
+  if (issue) return issue;
+  // The initial review flow collects teaching profile in expertise and pricing/schedule on its own page.
+  if (step === undefined || step === 2) {
+    const teachingIssue = validateTutor(draft, verification, 3) || validateTutor(draft, verification, 4);
+    if (teachingIssue) return teachingIssue;
+  }
+  if (step === undefined || step === 11) return validateTutor(draft, verification, 5) || validateTutor(draft, verification, 6);
+  return null;
+};
+
+/** Teaching details required before a tutor can apply for a learner's job. */
+export const validateTutorForTeaching = (draft: TutorDraft, verification: Verification, step?: number) => {
+  const issue = validateSteps(draft, verification, [3, 4, 5, 6, 7], step);
+  if (issue) return issue;
+  return step === undefined || step === 8 ? validateTutor(draft, verification, 8) : null;
 };

@@ -2,7 +2,7 @@ import {Router} from 'express';
 import {FieldValue} from 'firebase-admin/firestore';
 import {db} from '../config/firebase.js';
 import {requireAuth} from '../middleware/auth.js';
-import {emptyTutorDraft, validateTutor, validDate, type TutorDraft, type Verification} from '../domain/profiles.js';
+import {emptyTutorDraft, validateTutor, validateTutorForReview, validateTutorForTeaching, validDate, type TutorDraft, type Verification} from '../domain/profiles.js';
 import {validateSchedule} from '../domain/schedule.js';
 import {personalFields, resolvePersonalProfile} from '../domain/personalProfile.js';
 
@@ -20,7 +20,7 @@ profileRouter.post('/register', async (req, res) => {
       throw new Error('Tài khoản đã có hồ sơ.');
     }
     tx.create(ref, {uid, email: req.firebaseUser!.email || '', displayName: displayName.trim(), phoneNumber, role, accountStatus: 'active',
-      ...(role === 'tutor' && {tutorStatus: 'DRAFT', approvalStatus: 'draft'}), termsAcceptedAt: FieldValue.serverTimestamp(), termsVersion: '2026-09', createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp()});
+      ...(role === 'tutor' && {tutorStatus: 'DRAFT', approvalStatus: 'draft', teachingProfileComplete: false}), termsAcceptedAt: FieldValue.serverTimestamp(), termsVersion: '2026-09', createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp()});
   });
   res.status(201).json({ok: true});
 });
@@ -62,7 +62,9 @@ profileRouter.get('/tutor', async (req, res) => {
   const draft = {...defaults, ...legacy, ...profile.data(), ...personalFields(resolvePersonalProfile(user, personal.data(), profile.data()))};
   const aliases: Record<string, string> = {Văn: 'Ngữ văn', 'Anh văn': 'Tiếng Anh', Anh: 'Tiếng Anh', Lý: 'Vật lý', Hóa: 'Hóa học', Sinh: 'Sinh học', Sử: 'Lịch sử', Địa: 'Địa lý'};
   draft.subjects = [...new Set(draft.subjects.map((subject: string) => aliases[subject] || subject))];
-  res.json({account: user, status: tutorStatus(user), rejectionReason: user.rejectionReason || '', draft, verification: verification.data() || {front: '', back: '', portrait: ''}});
+  const privateVerification = (verification.data() as Verification | undefined) || {front: '', back: '', portrait: ''};
+  const teachingComplete = user.teachingProfileComplete !== false || validateTutorForTeaching(draft, privateVerification) === null;
+  res.json({account: user, status: tutorStatus(user), rejectionReason: user.rejectionReason || '', teachingComplete, draft, verification: privateVerification});
 });
 
 profileRouter.put('/tutor', async (req, res) => {
@@ -72,20 +74,34 @@ profileRouter.put('/tutor', async (req, res) => {
   const verification: Verification = {front: input.front || '', back: input.back || '', portrait: input.portrait || ''};
   if (Object.values(verification).some(value => typeof value !== 'string' || (value && !/^data:image\/(jpeg|png|webp);base64,/.test(value))) || Buffer.byteLength(JSON.stringify(verification)) > 850000) throw new Error('Ảnh xác minh không hợp lệ hoặc quá lớn.');
   const submit = req.body?.submit === true;
-  if (submit) { const error = validateTutor(draft, verification); if (error) throw new Error(error); }
+  const flow = req.body?.flow === 'review' || req.body?.flow === 'teaching' ? req.body.flow : 'edit';
+  if (submit) {
+    const error = flow === 'review' ? validateTutorForReview(draft, verification) : flow === 'teaching' ? validateTutorForTeaching(draft, verification) : validateTutor(draft, verification);
+    if (error) throw new Error(error);
+  }
   await db.runTransaction(async tx => {
     const ref = db.collection('users').doc(uid);
     const user = (await tx.get(ref)).data();
-    if (!user || user.role !== 'tutor' || user.accountStatus === 'locked' || !['DRAFT', 'REJECTED', 'APPROVED'].includes(tutorStatus(user))) throw new Error('Hồ sơ đang xét duyệt hoặc tài khoản không được phép sửa.');
+    const currentStatus = tutorStatus(user || {});
+    if (!user || user.role !== 'tutor' || user.accountStatus === 'locked' || !['DRAFT', 'REJECTED', 'APPROVED'].includes(currentStatus)) throw new Error('Hồ sơ đang xét duyệt hoặc tài khoản không được phép sửa.');
+    if (flow === 'review' && !['DRAFT', 'REJECTED'].includes(currentStatus)) throw new Error('Chỉ có thể gửi hồ sơ cơ bản từ trạng thái bản nháp hoặc bị từ chối.');
+    if (flow === 'teaching' && currentStatus !== 'APPROVED') throw new Error('Bạn cần được duyệt hồ sơ gia sư trước khi hoàn thiện thông tin nhận lớp.');
+    if (flow === 'teaching' && submit && validateTutorForTeaching(draft, verification)) throw new Error(validateTutorForTeaching(draft, verification)!);
+    if (flow === 'review' && submit && validateTutorForReview(draft, verification)) throw new Error(validateTutorForReview(draft, verification)!);
     const personalRef = db.collection('user_profiles').doc(uid);
     const personal = (await tx.get(personalRef)).data();
     tx.set(db.collection('tutor_profiles').doc(uid), {...draft, updatedAt: FieldValue.serverTimestamp()});
     tx.set(personalRef, {...personal, ...personalFields(draft), coordinates: draft.coordinates, updatedAt: FieldValue.serverTimestamp()});
     tx.set(db.collection('tutor_verifications').doc(uid), {...verification, updatedAt: FieldValue.serverTimestamp()});
-    // Editing an approved profile requires a fresh review; never publish unreviewed changes.
-    tx.update(ref, {photoURL: draft.photoURL, tutorStatus: submit ? 'PENDING' : 'DRAFT', approvalStatus: submit ? 'pending' : 'draft', accountStatus: submit ? 'pending' : 'active', identityVerified: false, educationVerified: false, updatedAt: FieldValue.serverTimestamp()});
+    if (flow === 'teaching') {
+      tx.update(ref, {...(submit && {teachingProfileComplete: true}), updatedAt: FieldValue.serverTimestamp()});
+    } else {
+      // Updating a reviewed profile starts a fresh review. The short review
+      // flow collects identity, education, core teaching details, price and schedule.
+      tx.update(ref, {photoURL: draft.photoURL, tutorStatus: submit ? 'PENDING' : 'DRAFT', approvalStatus: submit ? 'pending' : 'draft', accountStatus: submit ? 'pending' : 'active', identityVerified: false, educationVerified: false, updatedAt: FieldValue.serverTimestamp()});
+    }
   });
-  res.json({status: submit ? 'PENDING' : 'DRAFT'});
+  res.json({status: flow === 'teaching' ? 'APPROVED' : submit ? 'PENDING' : 'DRAFT'});
 });
 
 profileRouter.get('/personal', async (req, res) => {

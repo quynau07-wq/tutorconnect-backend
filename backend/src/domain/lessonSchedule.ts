@@ -27,6 +27,12 @@ export type ScheduledLesson = {
   status: keyof typeof LESSON_STATUS;
   rejectionReason: string;
 };
+/** Pending payment can be shown for clarity, but it is not an active lesson. */
+export function isScheduleVisibleLesson(lesson: ScheduledLesson) {
+  return !['WAIT_DECISION', 'WAIT_BALANCE', 'CANCELLED'].includes(
+    lesson.status,
+  );
+}
 export function vietnamToday(now = new Date()) {
   return new Date(now.getTime() + 7 * 3600000).toISOString().slice(0, 10);
 }
@@ -64,8 +70,9 @@ export function contractLessons(
         data.status === 'COMPLETED'
       )
         status = 'COMPLETED';
-      else if (['CANCELLED', 'VOID'].includes(data.status)) status = 'CANCELLED';
-      else if (data.status === 'WAIT_FIRST_PAYMENT') status = 'WAIT_PAYMENT';
+      else if (data.status === 'VOID' || data.status === 'WAIT_FIRST_PAYMENT')
+        status = 'WAIT_PAYMENT';
+      else if (data.status === 'CANCELLED') status = 'CANCELLED';
       else if (
         index > 0 &&
         ['FIRST_SCHEDULED', 'AWAIT_DECISION'].includes(data.status)
