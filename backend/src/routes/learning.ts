@@ -1,19 +1,28 @@
 import {activity} from '../domain/activity.js';
 import {Router} from 'express';
+import {learnerProfiles} from './learnerProfiles.js';
 import {FieldValue} from 'firebase-admin/firestore';
 import {db} from '../config/firebase.js';
 import {requireAuth} from '../middleware/auth.js';
 import {requireAdmin} from '../middleware/admin.js';
-import {account, tutorStatus} from './profile.js';
+import {account, tutorStatus, acceptsNewClasses} from './profile.js';
 import {matchSchedule, validateSchedule} from '../domain/schedule.js';
 import {emptyTutorDraft, validDate, validateTutorForTeaching} from '../domain/profiles.js';
 import {rankMonthlyTutors, vietnamMonth} from '../domain/tutorRanking.js';
 import {PACKAGES} from '../domain/packages.js';
-import {validateJobStartDate} from '../domain/jobDates.js';
+import {point, proximity, tutorJob} from '../domain/geo.js';
+import {validateJobStartDate, vietnamToday} from '../domain/jobDates.js';
 import {buildLearningPlan, validateLearningPreferences, validateAssessment, type Assessment} from '../domain/learningPlan.js';
 
 export const learningRouter = Router();
 learningRouter.use(requireAuth);
+learningRouter.use(async (req,res,next) => {
+  if ((/^\/(tutors|jobs|applications)(\/|$)/i.test(req.path) || (req.method==='POST' && /^\/learners\/?$/i.test(req.path))) &&
+      (await account(req.firebaseUser!.uid)).usageRole === 'LINKED_STUDENT')
+    throw new Error('Phụ huynh quản lý hồ sơ và tìm gia sư cho con.');
+  next();
+});
+learningRouter.use('/learners', learnerProfiles);
 const teachingProfileReady = (profile: Record<string, any> = {}) =>
   validateTutorForTeaching({...emptyTutorDraft(), ...profile}, {front: '', back: '', portrait: ''}) === null;
 const text = (value: unknown, required = false) => {
@@ -24,31 +33,33 @@ const number = (value: unknown, min = 0, max = 100000000) => {
   if ((typeof value !== 'number' && typeof value !== 'string') || value === '' || !Number.isFinite(Number(value)) || Number(value) < min || Number(value) > max) throw new Error('Giá trị số không hợp lệ.');
   return Number(value);
 };
-export async function publicTutor(uid: string) {
+export async function publicTutor(uid: string, origin?: unknown) {
   const [user, profile] = await Promise.all([db.collection('users').doc(uid).get(), db.collection('tutor_profiles').doc(uid).get()]);
   const data = user.data();
-  if (!data || data.role !== 'tutor' || tutorStatus(data) !== 'APPROVED') throw new Error('Gia sư chưa được duyệt hoặc không hoạt động.');
+  if (!data || !acceptsNewClasses(data)) throw new Error('Gia sư hiện không nhận lớp mới.');
   const p = {...data, ...profile.data()};
-  if (data.teachingProfileComplete === false && !teachingProfileReady(p)) throw new Error('Gia sư chưa hoàn thiện thông tin nhận lớp.');
   const fields = ['displayName', 'photoURL', 'title', 'bio', 'subjects', 'grades', 'levels', 'university', 'major', 'educationLevel', 'experience', 'experienceYears', 'teachingMethod', 'strengths', 'achievements', 'teachingModes', 'teachingAreas', 'travelRadius', 'onlinePrice', 'offlinePrice', 'priceUnit', 'availabilityStartDate', 'availability', 'identityVerified', 'educationVerified'];
-  return Object.fromEntries([['id', uid], ...fields.filter(key => p[key] !== undefined).map(key => [key, p[key]])]);
+  return Object.fromEntries([['id', uid], ...Object.entries(p.teachingModes?.some((m:string)=>m!=='ONLINE') ? proximity(origin,p.coordinates,p.travelRadius) : {}), ...fields.filter(key => p[key] !== undefined).map(key => [key, p[key]])]);
 }
 
 learningRouter.get('/learners', async (req, res) => {
   const uid = req.firebaseUser!.uid; await account(uid, 'user');
   const snapshot = await db.collection('learners').where('userId', '==', uid).get();
-  res.json(snapshot.docs.map(d => ({id: d.id, ...d.data()})));
+  res.json(snapshot.docs.filter(d => d.data().status !== 'ARCHIVED').map(d => ({id: d.id, ...d.data()})));
 });
 learningRouter.post('/learners', async (req, res) => {
   const uid = req.firebaseUser!.uid; await account(uid, 'user');
   const data: Record<string, any> = {userId: uid};
-  for (const key of ['fullName', 'dateOfBirth', 'gender', 'grade', 'school', 'academicLevel', 'subjects', 'goal']) data[key] = text(req.body[key], ['fullName', 'grade'].includes(key));
+  for (const key of ['fullName', 'dateOfBirth', 'gender', 'grade', 'school', 'academicLevel', 'subjects', 'goal']) {
+    const required = ['fullName', 'grade'].includes(key);
+    if (required || req.body[key] !== undefined) data[key] = text(req.body[key], required);
+  }
   if (req.body.learningPreferences !== undefined) data.learningPreferences = validateLearningPreferences(req.body.learningPreferences);
   if (data.dateOfBirth && (!validDate(data.dateOfBirth) || data.dateOfBirth > new Date().toISOString().slice(0, 10))) throw new Error('Ngày sinh không hợp lệ.');
   const ref = req.body.id ? db.collection('learners').doc(text(req.body.id, true)) : db.collection('learners').doc();
   await db.runTransaction(async tx => {
     const existing = await tx.get(ref);
-    if (req.body.id && (!existing.exists || existing.data()?.userId !== uid)) throw new Error('Không tìm thấy người học.');
+    if (req.body.id && (!existing.exists || existing.data()?.userId !== uid || existing.data()?.status === 'ARCHIVED')) throw new Error('Không tìm thấy người học.');
     tx.set(ref, {...data, updatedAt: FieldValue.serverTimestamp()}, {merge: true});
   });
   res.json({id: ref.id, ...data});
@@ -64,7 +75,7 @@ learningRouter.post('/learners/:id/assessments', async (req, res) => {
   const ref = db.collection('learners').doc(String(req.params.id));
   const plan = await db.runTransaction(async tx => {
     const learner = (await tx.get(ref)).data();
-    if (!learner || learner.userId !== uid) throw new Error('Không tìm thấy người học.');
+    if (!learner || learner.userId !== uid || learner.status === 'ARCHIVED') throw new Error('Không tìm thấy người học.');
     const preferences = validateLearningPreferences(learner.learningPreferences);
     const assessment = {...validateAssessment(req.body, preferences), recordedAt: new Date().toISOString()};
     const previous: Assessment[] = learner.assessments || [];
@@ -74,12 +85,6 @@ learningRouter.post('/learners/:id/assessments', async (req, res) => {
     return buildLearningPlan(preferences, assessments, learner.grade, learner.goal);
   });
   res.json(plan);
-});
-learningRouter.delete('/learners/:id', async (req, res) => {
-  const uid = req.firebaseUser!.uid; await account(uid, 'user');
-  const ref = db.collection('learners').doc(String(req.params.id));
-  await db.runTransaction(async tx => { const data = (await tx.get(ref)).data(); if (data?.userId !== uid) throw new Error('Không tìm thấy người học.'); tx.delete(ref); });
-  res.json({ok: true});
 });
 
 learningRouter.post('/jobs', async (req, res) => {
@@ -94,38 +99,86 @@ learningRouter.post('/jobs', async (req, res) => {
   if (!['FIXED', 'PLUS_MINUS_30', 'PLUS_MINUS_60', 'NEGOTIABLE'].includes(body.scheduleFlexibility)) throw new Error('Mức linh hoạt không hợp lệ.');
   if (!['ONLINE', 'OFFLINE'].includes(body.learningMode)) throw new Error('Hình thức học không hợp lệ.');
   const learnerId = text(body.learnerId, true);
-  if ((await db.collection('learners').doc(learnerId).get()).data()?.userId !== uid) throw new Error('Vui lòng chọn người học của bạn.');
   const data = {
     userId: uid, learnerId, startDate: body.startDate, subject: text(body.subject, true), grade: text(body.grade, true), goal: text(body.goal),
     ...(selectedPackage && {packageId: selectedPackage.id, packageLabel: selectedPackage.label}),
+    ...(body.learningMode==='OFFLINE' && body.coordinates!=null && {coordinates:point(body.coordinates)}),
     learningMode: body.learningMode, location: text(body.location, body.learningMode === 'OFFLINE'),
     sessionsPerWeek: number(body.sessionsPerWeek, 1, 21), durationMinutes: number(body.durationMinutes, 15, 480),
     budget: number(body.budget), requirements: text(body.requirements), description: text(body.description),
     schedule: body.schedule, scheduleFlexibility: body.scheduleFlexibility, status: 'OPEN', createdAt: FieldValue.serverTimestamp(),
   };
-  const ref = await db.collection('job_posts').add(data);
+  const ref = db.collection('job_posts').doc();
+  await db.runTransaction(async tx => {
+    const learner = (await tx.get(db.collection('learners').doc(learnerId))).data();
+    if (learner?.userId !== uid || learner.status === 'ARCHIVED') throw new Error('Vui lòng chọn người học đang hoạt động của bạn.');
+    tx.create(ref, data);
+  });
   res.status(201).json({id: ref.id, ...data});
 });
 
+async function tutorApplications(uid: string) {
+  const result = await db.collection('applications').where('tutorId', '==', uid).get();
+  return new Map(result.docs.map(doc => {
+    const a = doc.data();
+    return [a.jobId, {applicationStatus:a.status, recommended:a.source==='ADMIN_RECOMMENDATION'}];
+  }));
+}
+
 learningRouter.get('/jobs', async (req, res) => {
   const uid = req.firebaseUser!.uid; const user = await account(uid);
-  const query = user.role === 'user' ? db.collection('job_posts').where('userId', '==', uid) : db.collection('job_posts').where('status', '==', 'OPEN');
-  const snapshot = await query.get();
-  const availability = user.role === 'tutor' ? (await db.collection('tutor_profiles').doc(uid).get()).data()?.availability || [] : [];
-  res.json(snapshot.docs.map(d => ({id: d.id, ...d.data(), ...(user.role === 'tutor' && matchSchedule(d.data().schedule || [], availability, d.data().scheduleFlexibility))})));
+  const query = user.role !== 'tutor' ? db.collection('job_posts').where('userId', '==', uid) : db.collection('job_posts').where('status', '==', 'OPEN');
+  const [snapshot, applications] = await Promise.all([query.get(),user.role==='tutor' ? tutorApplications(uid) : undefined]);
+  const profile = user.role==='tutor' ? (await db.collection('tutor_profiles').doc(uid).get()).data() : undefined;
+  res.json(snapshot.docs.map(d => ({id: d.id, ...(user.role!=='tutor' ? d.data() : {
+    ...tutorJob(d.data(),tutorStatus(user)==='APPROVED'?profile:undefined),
+    ...applications?.get(d.id),
+    ...matchSchedule(d.data().schedule || [], profile?.availability||[], d.data().scheduleFlexibility),
+    acceptingClasses:user.acceptingClasses !== false,
+  })})));
 });
 learningRouter.get('/jobs/:id', async (req, res) => {
   const user = await account(req.firebaseUser!.uid);
   const snapshot = await db.collection('job_posts').doc(String(req.params.id)).get();
   const data = snapshot.data();
-  if (!data || (user.role === 'user' && data.userId !== req.firebaseUser!.uid)) throw new Error('Không tìm thấy bài đăng.');
-  res.json({id: snapshot.id, ...data});
+  if (!data || (user.role !== 'tutor' && data.userId !== req.firebaseUser!.uid)) throw new Error('Không tìm thấy bài đăng.');
+  const own = user.role==='tutor'
+    ? (await db.collection('applications').doc(snapshot.id+'_'+req.firebaseUser!.uid).get()).data()
+    : undefined;
+  const application = own && own.tutorId===req.firebaseUser!.uid && own.jobId===snapshot.id
+    ? {applicationStatus:own.status,recommended:own.source==='ADMIN_RECOMMENDATION',sentIntroduction:own.introduction}
+    : undefined;
+  // Keep the birth date, school and other private learner fields out of the job response.
+  let learnerSummary: {name: string; age?: number; photo?: string} | undefined;
+  if (user.role === 'tutor' && tutorStatus(user) === 'APPROVED' &&
+      (data.status === 'OPEN' || application?.applicationStatus === 'ACCEPTED') &&
+      typeof data.learnerId === 'string' && data.learnerId && !data.learnerId.includes('/')) {
+    const learner = (await db.collection('learners').doc(data.learnerId).get()).data();
+    if (learner && data.userId && learner.userId === data.userId && learner.status !== 'ARCHIVED' && typeof learner.fullName === 'string') {
+      learnerSummary = {name: learner.fullName.trim()};
+      const birthday = learner.interests?.birthday || learner.dateOfBirth;
+      const today = vietnamToday();
+      if (typeof birthday === 'string' && validDate(birthday) && birthday <= today) {
+        learnerSummary.age = Number(today.slice(0,4)) - Number(birthday.slice(0,4)) - Number(today.slice(5) < birthday.slice(5));
+      }
+      const photo = learner.interests?.photo;
+      if (typeof photo === 'string' && photo.length <= 180000 && /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(photo)) {
+        learnerSummary.photo = photo;
+      }
+    }
+  }
+  const details=user.role==='tutor'?tutorJob(data,tutorStatus(user)==='APPROVED'?(await db.collection('tutor_profiles').doc(req.firebaseUser!.uid).get()).data():undefined):data;
+  res.json({id: snapshot.id, ...details, ...(user.role === 'tutor' && {...application,learnerSummary,acceptingClasses:user.acceptingClasses !== false})});
 });
 learningRouter.patch('/jobs/:id', async (req, res) => {
   const uid = req.firebaseUser!.uid; await account(uid, 'user');
   const ref = db.collection('job_posts').doc(String(req.params.id));
   if (!['OPEN', 'CLOSED'].includes(req.body.status)) throw new Error('Trạng thái không hợp lệ.');
-  await db.runTransaction(async tx => { const data = (await tx.get(ref)).data(); if (data?.userId !== uid || data.status === 'MATCHED') throw new Error('Không thể thay đổi bài đăng.'); tx.update(ref, {status: req.body.status}); });
+  await db.runTransaction(async tx => { const data = (await tx.get(ref)).data(); if (data?.userId !== uid || data.status === 'MATCHED') throw new Error('Không thể thay đổi bài đăng.'); if(req.body.status==='CLOSED'){
+    const related=await tx.get(db.collection('learning_contracts').where('jobId','==',ref.id));
+    if(related.docs.some(d=>['INVITED','WAIT_FIRST_PAYMENT'].includes(d.data().status)))throw Error('Hãy hủy đăng ký gói đang chờ trước khi đóng bài đăng.');
+  }
+  tx.update(ref, {status: req.body.status}); });
   res.json({ok: true});
 });
 
@@ -137,6 +190,7 @@ learningRouter.post('/jobs/:id/applications', async (req, res) => {
   await db.runTransaction(async tx => {
     const [user, job, existing, profile] = await Promise.all([tx.get(db.collection('users').doc(uid)), tx.get(db.collection('job_posts').doc(jobId)), tx.get(ref), tx.get(db.collection('tutor_profiles').doc(uid))]);
     if (tutorStatus(user.data() || {}) !== 'APPROVED') throw new Error('Chỉ gia sư đã duyệt mới được ứng tuyển.');
+    if (!acceptsNewClasses(user.data() || {})) throw new Error('Bạn đang tạm ngừng nhận lớp. Hãy bật nhận lớp trên Trang chủ trước khi ứng tuyển.');
     if (user.data()?.teachingProfileComplete === false && !teachingProfileReady(profile.data() || {})) throw new Error('Hãy hoàn thiện hồ sơ dạy trước khi ứng tuyển.');
     if (!job.exists || job.data()?.status !== 'OPEN') throw new Error('Bài đăng không còn nhận ứng tuyển.');
     if (existing.exists) throw new Error('Bạn đã ứng tuyển bài đăng này.');
@@ -149,9 +203,14 @@ learningRouter.post('/jobs/:id/applications', async (req, res) => {
   res.status(201).json({id: ref.id});
 });
 learningRouter.get('/applications', async (req, res) => {
-  const uid = req.firebaseUser!.uid; await account(uid, 'tutor');
+  const uid = req.firebaseUser!.uid; const user=await account(uid, 'tutor');
   const snapshot = await db.collection('applications').where('tutorId', '==', uid).get();
-  res.json(await Promise.all(snapshot.docs.map(async d => ({id: d.id, ...d.data(), job: (await db.collection('job_posts').doc(d.data().jobId).get()).data()}))));
+  const profile=(await db.collection('tutor_profiles').doc(uid).get()).data();
+  const rows = await Promise.all(snapshot.docs.map(async d => ({
+    id:d.id, ...d.data(), createdAtMs:d.data().createdAt?.toMillis?.() || 0,
+    job:tutorJob((await db.collection('job_posts').doc(d.data().jobId).get()).data()||{},tutorStatus(user)==='APPROVED'?profile:undefined),
+  })));
+  res.json(rows.sort((a,b)=>b.createdAtMs-a.createdAtMs));
 });
 learningRouter.get('/jobs/:id/applications', async (req, res) => {
   const uid = req.firebaseUser!.uid; await account(uid, 'user');
@@ -169,18 +228,22 @@ learningRouter.patch('/applications/:id', async (req, res) => {
     if (!application || application.userId !== uid || application.status !== 'PENDING') throw new Error('Ứng viên không hợp lệ.');
     const job = db.collection('job_posts').doc(application.jobId);
     const jobData = (await tx.get(job)).data();
-    const tutor = (await tx.get(db.collection('users').doc(application.tutorId))).data();
-    if (jobData?.status !== 'OPEN') throw new Error('Bài đăng đã đóng hoặc đã chọn gia sư.');
-    if (req.body.status === 'ACCEPTED' && tutorStatus(tutor || {}) !== 'APPROVED') throw new Error('Gia sư không còn đủ điều kiện nhận lớp.');
-    const others = req.body.status === 'ACCEPTED' ? await tx.get(db.collection('applications').where('jobId', '==', application.jobId)) : null;
-    tx.update(ref, {status: req.body.status, updatedAt: FieldValue.serverTimestamp()});
-    activity(tx, '', application, uid, req.body.status === 'ACCEPTED' ? 'Đơn ứng tuyển được chấp nhận' : 'Đơn ứng tuyển bị từ chối');
-    if (req.body.status === 'ACCEPTED') {
-      tx.update(job, {status: 'MATCHED', tutorId: application.tutorId});
-      others?.docs.filter(d => d.id !== ref.id && d.data().status === 'PENDING').forEach(d => tx.update(d.ref, {status: 'REJECTED'}));
+    if(jobData?.status!=='OPEN')throw Error('Bài đăng không còn mở.');
+    if(req.body.status==='ACCEPTED')throw Error('Hãy đăng ký và thanh toán buổi đầu để chọn gia sư.');
+    const booked=await tx.get(db.collection('learning_contracts').where('applicationId','==',ref.id));
+    for(const d of booked.docs){
+      const c=d.data();
+      if(c.status==='INVITED')throw Error('Đã thanh toán buổi đầu và đang chờ gia sư phản hồi.');
+      if(c.status==='WAIT_FIRST_PAYMENT' && (c.zaloOrderId||c.momoOrderId)){
+        const order=(await tx.get(db.collection('payment_orders').doc(c.zaloOrderId||c.momoOrderId))).data();
+        if(order&&order.status!=='failed')throw Error('Đang xử lý thanh toán. Vui lòng kiểm tra trước khi từ chối.');
+      }
     }
+    for(const d of booked.docs)if(d.data().status==='WAIT_FIRST_PAYMENT')tx.update(d.ref,{status:'VOID',voidReason:'Phụ huynh từ chối ứng tuyển'});
+    tx.update(ref,{status:'REJECTED',updatedAt:FieldValue.serverTimestamp()});
+    activity(tx,'',application,uid,'Đơn ứng tuyển bị từ chối');
   });
-  res.json({ok: true});
+  res.json({ok:true});
 });
 learningRouter.get('/tutors/monthly-top', async (req, res) => {
   await account(req.firebaseUser!.uid);
@@ -190,20 +253,21 @@ learningRouter.get('/tutors/monthly-top', async (req, res) => {
   const tutors = [];
   for (const entry of ranked) {
     const user = (await db.collection('users').doc(entry.id).get()).data();
-    if (!user || user.role !== 'tutor' || tutorStatus(user) !== 'APPROVED') continue;
+    if (!user || !acceptsNewClasses(user)) continue;
     try { tutors.push({...await publicTutor(entry.id), monthlyClasses: entry.monthlyClasses}); }
     catch { continue; }
     if (tutors.length === 3) break;
   }
   res.json({month: vietnamMonth(now).label, tutors});
 });
-learningRouter.get('/tutors/:id', async (req, res) => { await account(req.firebaseUser!.uid); res.json(await publicTutor(String(req.params.id))); });
+learningRouter.get('/tutors/:id', async (req, res) => { await account(req.firebaseUser!.uid); res.json(await publicTutor(String(req.params.id),(await db.collection('user_profiles').doc(req.firebaseUser!.uid).get()).data()?.coordinates)); });
 learningRouter.get('/tutors', async (req, res) => {
   await account(req.firebaseUser!.uid);
   const users = await db.collection('users').where('role', '==', 'tutor').get();
-  const approved = users.docs.filter(d => tutorStatus(d.data()) === 'APPROVED');
+  const origin=(await db.collection('user_profiles').doc(req.firebaseUser!.uid).get()).data()?.coordinates;
+  const approved = users.docs.filter(d => acceptsNewClasses(d.data()));
   const tutors = await Promise.all(approved.map(async d => {
-    try { return await publicTutor(d.id); } catch { return null; }
+    try { return await publicTutor(d.id,origin); } catch { return null; }
   }));
   res.json(tutors.filter((tutor): tutor is NonNullable<typeof tutor> => tutor !== null));
 });
@@ -222,9 +286,9 @@ learningRouter.get('/admin/jobs/:id/candidates', ...requireAdmin, async (req, re
   const existing = await db.collection('applications').where('jobId', '==', jobId).get();
   if (existing.docs.some(d => d.data().source !== 'ADMIN_RECOMMENDATION')) throw new Error('Bài đăng đã có gia sư ứng tuyển.');
   const users = await db.collection('users').where('role', '==', 'tutor').get();
-  const candidates = await Promise.all(users.docs.filter(d => tutorStatus(d.data()) === 'APPROVED').map(async d => {
+  const candidates = await Promise.all(users.docs.filter(d => acceptsNewClasses(d.data())).map(async d => {
     try {
-    const tutor = await publicTutor(d.id);
+    const tutor = await publicTutor(d.id,job.coordinates);
     if (tutor.availabilityStartDate && job.startDate && job.startDate < tutor.availabilityStartDate) return null;
     return {...tutor, alreadyRecommended: existing.docs.some(a => a.data().tutorId === d.id),
       subjectMatch: (tutor.subjects || []).includes(job.subject), gradeMatch: (tutor.grades || []).includes(job.grade),
@@ -249,7 +313,7 @@ learningRouter.post('/admin/jobs/:id/recommendations', ...requireAdmin, async (r
     ]);
     if (!job || job.status !== 'OPEN') throw new Error('Bài đăng không còn mở.');
     if (existing.docs.some(d => d.data().source !== 'ADMIN_RECOMMENDATION')) throw new Error('Bài đăng đã có gia sư ứng tuyển, không thể đề xuất thêm.');
-    if (tutors.some(d => d.data()?.role !== 'tutor' || tutorStatus(d.data() || {}) !== 'APPROVED')) throw new Error('Chỉ đề xuất gia sư đã duyệt và đang hoạt động.');
+    if (tutors.some(d => !acceptsNewClasses(d.data() || {}))) throw new Error('Chỉ đề xuất gia sư đã duyệt và đang nhận lớp.');
     if (tutors.some((d, index) => d.data()?.teachingProfileComplete === false && !teachingProfileReady(profiles[index].data() || {}))) throw new Error('Chỉ đề xuất gia sư đã hoàn thiện thông tin nhận lớp.');
     const fresh = ids.filter(id => !existing.docs.some(d => d.data().tutorId === id));
     if (!fresh.length) return;

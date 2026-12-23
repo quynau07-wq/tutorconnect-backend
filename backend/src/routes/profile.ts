@@ -1,4 +1,5 @@
 import {Router} from 'express';
+import {isStudentLogin} from '../domain/studentLogin.js';
 import {FieldValue} from 'firebase-admin/firestore';
 import {db} from '../config/firebase.js';
 import {requireAuth} from '../middleware/auth.js';
@@ -8,10 +9,23 @@ import {personalFields, resolvePersonalProfile} from '../domain/personalProfile.
 
 export const profileRouter = Router();
 profileRouter.use(requireAuth);
+async function ensureUniquePhone(
+  tx: FirebaseFirestore.Transaction,
+  phoneNumber: string,
+  excludeUid: string,
+) {
+  const snap = await tx.get(db.collection('users').where('phoneNumber', '==', phoneNumber).limit(5));
+  if (snap.docs.some(d => d.id !== excludeUid)) {
+    throw new Error('Số điện thoại này đã được sử dụng cho một tài khoản khác.');
+  }
+}
+
 profileRouter.post('/register', async (req, res) => {
+  if (isStudentLogin(req.firebaseUser!.email || '')) throw new Error('Vui lòng dùng địa chỉ email cá nhân.');
   const uid = req.firebaseUser!.uid;
   const {role, displayName, phoneNumber, acceptedTerms} = req.body || {};
-  if (!['user', 'tutor'].includes(role) || typeof displayName !== 'string' || !displayName.trim() || typeof phoneNumber !== 'string' || !/^0\d{9}$/.test(phoneNumber) || acceptedTerms !== true) throw new Error('Thông tin đăng ký hoặc đồng ý điều khoản chưa hợp lệ.');
+  const normalizedPhone = typeof phoneNumber === 'string' ? phoneNumber.replace(/\s+/g, '').trim() : '';
+  if (!['user', 'student', 'tutor'].includes(role) || typeof displayName !== 'string' || !displayName.trim() || !/^0\d{9}$/.test(normalizedPhone) || acceptedTerms !== true) throw new Error('Thông tin đăng ký hoặc đồng ý điều khoản chưa hợp lệ.');
   const ref = db.collection('users').doc(uid);
   await db.runTransaction(async tx => {
     const existing = await tx.get(ref);
@@ -19,7 +33,8 @@ profileRouter.post('/register', async (req, res) => {
       if (existing.data()?.role === role && existing.data()?.termsVersion === '2026-09') return;
       throw new Error('Tài khoản đã có hồ sơ.');
     }
-    tx.create(ref, {uid, email: req.firebaseUser!.email || '', displayName: displayName.trim(), phoneNumber, role, accountStatus: 'active',
+    await ensureUniquePhone(tx, normalizedPhone, uid);
+    tx.create(ref, {uid, email: req.firebaseUser!.email || '', displayName: displayName.trim(), phoneNumber: normalizedPhone, role, accountStatus: 'active',
       ...(role === 'tutor' && {tutorStatus: 'DRAFT', approvalStatus: 'draft', teachingProfileComplete: false}), termsAcceptedAt: FieldValue.serverTimestamp(), termsVersion: '2026-09', createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp()});
   });
   res.status(201).json({ok: true});
@@ -30,8 +45,8 @@ export async function account(uid: string, role?: string): Promise<Record<string
   const data = snapshot.data();
   if (!data || data.accountStatus === 'locked' || data.disabled) throw new Error('Tài khoản không hoạt động.');
   const normalized = data.role === 'parent' ? 'user' : data.role;
-  if (!['user', 'tutor'].includes(normalized)) throw new Error('Vai trò tài khoản không hợp lệ.');
-  if (role && normalized !== role) throw new Error('Bạn không có quyền thực hiện thao tác này.');
+  if (!['user', 'student', 'tutor'].includes(normalized)) throw new Error('Vai trò tài khoản không hợp lệ.');
+  if (role && !(role === 'user' && normalized === 'student') && normalized !== role) throw new Error('Bạn không có quyền thực hiện thao tác này.');
   return {...data, role: normalized};
 }
 const safeDraft = (input: Record<string, any>): TutorDraft => {
@@ -53,6 +68,23 @@ const safeDraft = (input: Record<string, any>): TutorDraft => {
   return output as TutorDraft;
 };
 
+export const acceptsNewClasses = (user: Record<string, any>) =>
+  user.role === 'tutor' && tutorStatus(user) === 'APPROVED' && user.acceptingClasses !== false;
+
+profileRouter.patch('/tutor/accepting-classes', async (req, res) => {
+  const uid = req.firebaseUser!.uid;
+  const value = req.body?.acceptingClasses;
+  if (typeof value !== 'boolean') throw Error('Trạng thái nhận lớp không hợp lệ.');
+  const ref = db.collection('users').doc(uid);
+  await db.runTransaction(async tx => {
+    const user = (await tx.get(ref)).data();
+    if (!user || user.role !== 'tutor' || tutorStatus(user) !== 'APPROVED')
+      throw Error('Chỉ gia sư đã được duyệt mới có thể đổi trạng thái nhận lớp.');
+    tx.update(ref, {acceptingClasses:value, updatedAt:FieldValue.serverTimestamp()});
+  });
+  res.json({acceptingClasses:value});
+});
+
 profileRouter.get('/tutor', async (req, res) => {
   const uid = req.firebaseUser!.uid;
   const user = await account(uid, 'tutor');
@@ -64,7 +96,7 @@ profileRouter.get('/tutor', async (req, res) => {
   draft.subjects = [...new Set(draft.subjects.map((subject: string) => aliases[subject] || subject))];
   const privateVerification = (verification.data() as Verification | undefined) || {front: '', back: '', portrait: ''};
   const teachingComplete = user.teachingProfileComplete !== false || validateTutorForTeaching(draft, privateVerification) === null;
-  res.json({account: user, status: tutorStatus(user), rejectionReason: user.rejectionReason || '', teachingComplete, draft, verification: privateVerification});
+  res.json({account: user, status: tutorStatus(user), acceptingClasses: acceptsNewClasses(user), rejectionReason: user.rejectionReason || '', teachingComplete, draft, verification: privateVerification});
 });
 
 profileRouter.put('/tutor', async (req, res) => {
@@ -109,17 +141,21 @@ profileRouter.get('/personal', async (req, res) => {
   const user = await account(uid);
   const personal = (await db.collection('user_profiles').doc(uid).get()).data();
   const tutor = user.role === 'tutor' ? (await db.collection('tutor_profiles').doc(uid).get()).data() : undefined;
-  res.json(resolvePersonalProfile(user, personal, tutor));
+  res.json({...resolvePersonalProfile(user, personal, tutor),...(tutor&&{travelRadius:tutor.travelRadius||'5'})});
 });
 profileRouter.put('/personal', async (req, res) => {
   const uid = req.firebaseUser!.uid;
-  await account(uid);
+  const current = await account(uid);
+  if (current.usageRole === 'LINKED_STUDENT') throw new Error('Hãy cập nhật thông tin cơ bản trong hồ sơ học sinh.');
   const data: Record<string, any> = {};
   for (const key of ['displayName', 'phoneNumber', 'photoURL', 'dateOfBirth', 'gender', 'province', 'ward', 'district', 'address']) {
     if (typeof req.body?.[key] !== 'string') throw new Error('Thông tin cá nhân không hợp lệ.');
     data[key] = req.body[key].trim();
   }
-  if (!data.displayName || !/^0\d{9}$/.test(data.phoneNumber) || (data.dateOfBirth && (!validDate(data.dateOfBirth) || data.dateOfBirth > new Date().toISOString().slice(0, 10)))) throw new Error('Vui lòng kiểm tra họ tên, số điện thoại và ngày sinh.');
+  const optionalPhone = current.createdByParentUid && current.usageRole === 'LINKED_STUDENT' && !data.phoneNumber;
+  if (!data.displayName || (!optionalPhone && !/^0\d{9}$/.test(data.phoneNumber)) || (data.dateOfBirth && (!validDate(data.dateOfBirth) || data.dateOfBirth > new Date().toISOString().slice(0, 10)))) throw new Error('Vui lòng kiểm tra họ tên, số điện thoại và ngày sinh.');
+  const radius=req.body.travelRadius;
+  if (current.role==='tutor' && radius!=null && !['3','5','10','15','20'].includes(radius)) throw Error('Bán kính di chuyển không hợp lệ.');
   const coordinates = req.body.coordinates ?? null;
   if (coordinates && (!Number.isFinite(coordinates.latitude) || !Number.isFinite(coordinates.longitude) || Math.abs(coordinates.latitude) > 90 || Math.abs(coordinates.longitude) > 180)) throw new Error('Tọa độ không hợp lệ.');
   if (Buffer.byteLength(JSON.stringify(data)) > 850000) throw new Error('Ảnh quá lớn.');
@@ -127,11 +163,12 @@ profileRouter.put('/personal', async (req, res) => {
     const userRef = db.collection('users').doc(uid);
     const user = (await tx.get(userRef)).data();
     if (!user || user.accountStatus === 'locked' || user.disabled) throw new Error('Tài khoản không hoạt động.');
+    if (data.phoneNumber) await ensureUniquePhone(tx, data.phoneNumber, uid);
     const tutorRef = db.collection('tutor_profiles').doc(uid);
     const tutor = user.role === 'tutor' ? await tx.get(tutorRef) : null;
     tx.set(db.collection('user_profiles').doc(uid), {...data, coordinates, updatedAt: FieldValue.serverTimestamp()});
     tx.update(userRef, {displayName: data.displayName, phoneNumber: data.phoneNumber, photoURL: data.photoURL, updatedAt: FieldValue.serverTimestamp()});
-    if (tutor?.exists) tx.update(tutorRef, {...personalFields(data), coordinates, updatedAt: FieldValue.serverTimestamp()});
+    if (tutor?.exists) tx.update(tutorRef, {...personalFields(data), ...(radius&&{travelRadius:radius}), coordinates, updatedAt: FieldValue.serverTimestamp()});
   });
   res.json({ok: true});
 });

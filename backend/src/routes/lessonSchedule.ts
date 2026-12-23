@@ -1,4 +1,6 @@
+import {matched,area} from '../domain/geo.js';
 import { Router } from 'express';
+import { developmentPackage } from '../domain/developmentPackage.js';
 import { db } from '../config/firebase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { account } from './profile.js';
@@ -13,35 +15,73 @@ lessonScheduleRouter.get('/', async (req, res) => {
     .collection('learning_contracts')
     .where(user.role === 'tutor' ? 'tutorId' : 'userId', '==', uid)
     .get();
-  const lessons = snapshot.docs
-    .flatMap(d => contractLessons(d.id, d.data(), now).filter(isScheduleVisibleLesson))
+  const dependent=user.usageRole==='LINKED_STUDENT';
+  const docs = dependent ? [] as typeof snapshot.docs : [...snapshot.docs];
+  if (user.role !== 'tutor') {
+    const linked = await db.collection('learners').where('linkedStudentUid', '==', uid).get();
+    for (const learner of linked.docs) {
+      if (learner.data().status === 'ARCHIVED') continue;
+      const contracts = await db.collection('learning_contracts').where('learnerId', '==', learner.id).get();
+      docs.push(
+        ...contracts.docs.filter(
+          doc => doc.data().userId === learner.data().userId && doc.data().userId !== uid,
+        ),
+      );
+    }
+  }
+  const preview = dependent ? null : await developmentPackage(uid, undefined, user.role === 'tutor');
+  const lessons = docs
+    .filter(doc => !['VOID','INVITED'].includes(doc.data().status) && !(user.role==='tutor' && doc.data().status==='WAIT_FIRST_PAYMENT'))
+    .flatMap(d => {
+      const data=d.data();
+      const visible=contractLessons(d.id,data,now).filter(isScheduleVisibleLesson);
+      if(user.role==='tutor'&&!matched(data))return visible.map(l=>({...l,location:l.mode==='ONLINE'?'':area(l.location)}));
+      if (!dependent) return visible;
+      return visible.filter(l=>l.status!=='WAIT_PAYMENT').map(lesson=>{
+        const record=data.lessonRecords?.[lesson.lessonIndex];
+        const attendance=record?.attendance;
+        const feedback=['REPORTED','CONFIRMED'].includes(attendance?.status)
+          ? attendance.review?.comment || record?.journal?.feedback : undefined;
+        return {...lesson,feedback,feedbackAt:feedback ? attendance.reportedAtMs : undefined};
+      });
+    })
+    .concat(preview ? contractLessons(preview.contract.id, preview.contract, now) : [])
     .sort(
       (a, b) =>
-        `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`) ||
-        a.id.localeCompare(b.id),
+        `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`) || a.id.localeCompare(b.id),
     );
   res.json({ role: user.role, today: vietnamToday(now), lessons });
 });
 lessonScheduleRouter.get('/:contractId/:index', async (req, res) => {
   const uid = req.firebaseUser!.uid;
   const user = await account(uid);
-  const data = (
-    await db
-      .collection('learning_contracts')
-      .doc(String(req.params.contractId))
-      .get()
-  ).data();
+  const contractId = String(req.params.contractId);
+  const preview = contractId.startsWith('dev_month_') ? await developmentPackage(uid, undefined, user.role === 'tutor') : undefined;
+  const data = preview && preview.contract.id === contractId ? preview.contract :
+    (await db.collection('learning_contracts').doc(contractId).get()).data();
   const index = String(req.params.index);
+  const learner =
+    user.role !== 'tutor' && data?.learnerId && data.userId !== uid
+      ? (await db.collection('learners').doc(data.learnerId).get()).data()
+      : undefined;
+  const linked =
+    learner?.linkedStudentUid === uid && learner?.userId === data?.userId && learner?.status !== 'ARCHIVED';
   if (
     !data ||
-    data[user.role === 'tutor' ? 'tutorId' : 'userId'] !== uid ||
+    ['VOID','INVITED'].includes(data.status) ||
+    (!linked && data[user.role === 'tutor' ? 'tutorId' : 'userId'] !== uid) ||
     !/^(0|[1-9]\d*)$/.test(index)
   )
     return res.status(404).json({ message: 'Không tìm thấy buổi học.' });
-  const lesson = contractLessons(String(req.params.contractId), data)[
-    Number(index)
-  ];
-  if (!lesson || !isScheduleVisibleLesson(lesson))
+  const lesson = contractLessons(String(req.params.contractId), data)[Number(index)];
+  if (!lesson || (!isScheduleVisibleLesson(lesson) && !(user.role==='tutor' && lesson.status!=='CANCELLED')))
     return res.status(404).json({ message: 'Không tìm thấy buổi học.' });
-  res.json({ lesson, role: user.role });
+  const record=data.lessonRecords?.[lesson.lessonIndex];
+  const topic = data.simulation && preview ? preview.lessons[lesson.lessonIndex] :
+    linked && record ? {
+      description:record.attendance?.review?.comment || record.journal?.feedback,
+      homework:record.journal?.homework ? {title:lesson.subject,instructions:record.journal.homework} : undefined,
+    } : undefined;
+  if(user.role==='tutor'&&!matched(data))lesson.location=lesson.mode==='ONLINE'?'':area(lesson.location);
+  res.json({ ...(matched(data)&&data.mode!=='ONLINE'&&{coordinates:data.coordinates?.accuracy==='ward'?undefined:data.coordinates,canNavigate:true}),lesson, role: user.role, topic, linked:!!linked, simulation:!!preview });
 });

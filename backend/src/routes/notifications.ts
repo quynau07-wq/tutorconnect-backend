@@ -94,8 +94,12 @@ notificationsRouter.get('/tasks/current', async (req, res) => {
   for (const doc of docs.docs) {
     const c = doc.data();
     if (['VOID', 'CANCELLED'].includes(c.status)) continue;
+    if(c.status==='INVITED'){
+      if(user.role==='tutor'&&c.tutorConsent==='PENDING')tasks.push({id:doc.id,title:'Phản hồi lời mời dạy '+c.subject,contractId:doc.id});
+      continue;
+    }
     if (
-      user.role === 'user' &&
+      user.role !== 'tutor' &&
       ['WAIT_FIRST_PAYMENT', 'WAIT_BALANCE', 'AWAIT_DECISION'].includes(
         c.status,
       )

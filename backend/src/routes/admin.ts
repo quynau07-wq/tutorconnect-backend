@@ -6,20 +6,28 @@ import {getAuth} from 'firebase-admin/auth';
 import {db} from '../config/firebase.js';
 import {requireAdmin, requireSuperAdmin} from '../middleware/admin.js';
 import {tutorStatus} from './profile.js';
+import {tutorChanges} from '../domain/adminTutorEdit.js';
 import {revenueRange, summarizeRevenue} from '../domain/revenue.js';
 
 const router = Router();
 const tutors = db.collection('users');
+// The admin API groups learner accounts under "user" without changing their stored roles.
+const learnerRoles = ['user', 'parent', 'student'];
+const adminListRole = (role: unknown) =>
+  typeof role === 'string' && learnerRoles.includes(role) ? 'user' : role === 'tutor' ? 'tutor' : null;
 const withTutorProfile = async (item: Record<string, any>) => {
-  if (item.role !== 'tutor') return {...item, ...(await db.collection('user_profiles').doc(item.id).get()).data()};
+  if (item.role !== 'tutor') {
+    const profile = await db.collection('user_profiles').doc(item.id).get();
+    return {...item, ...profile.data(), id: item.id, role: item.role, accountStatus: item.accountStatus};
+  }
   const [profile, verification] = await Promise.all([db.collection('tutor_profiles').doc(item.id).get(), db.collection('tutor_verifications').doc(item.id).get()]);
   return {...item, ...profile.data(), tutorStatus: tutorStatus(item), verification: verification.data() || null};
 };
 
 const serializeUser = (document: QueryDocumentSnapshot) => ({
-  id: document.id,
   ...document.data(),
-  role: document.data().role === 'parent' ? 'user' : document.data().role,
+  id: document.id,
+  role: adminListRole(document.data().role),
   accountStatus: accountStatus(document.data()),
   approvalStatus: document.data().role === 'tutor'
     ? document.data().approvalStatus || 'pending'
@@ -28,7 +36,7 @@ const serializeUser = (document: QueryDocumentSnapshot) => ({
 
 const profileUpdates = (body: Record<string, unknown>, isTutor: boolean) => {
   const updates: Record<string, any> = {};
-  const fields = ['displayName', 'phoneNumber', 'dateOfBirth', 'address', 'photoURL', 'documentBase64', ...(isTutor ? ['degreeImageBase64', 'certificateImageBase64', 'experience', 'bio'] : [])];
+  const fields = ['displayName', 'phoneNumber', 'dateOfBirth', 'address', 'province', 'ward', 'district', 'photoURL', 'documentBase64', ...(isTutor ? ['degreeImageBase64', 'certificateImageBase64', 'experience', 'bio'] : [])];
   for (const field of fields) {
     const value = body[field];
     if (value === undefined) continue;
@@ -119,24 +127,39 @@ router.patch('/users/:role/:uid', ...requireAdmin, async (request, response, nex
   const uid = String(request.params.uid);
   const profile = tutors.doc(uid);
   const snapshot = await profile.get();
-  if (!snapshot.exists || (snapshot.data()?.role === 'parent' ? 'user' : snapshot.data()?.role) !== role) { response.status(404).json({message: 'User profile not found'}); return; }
+  if (!snapshot.exists || adminListRole(snapshot.data()?.role) !== role) { response.status(404).json({message: 'Không tìm thấy tài khoản.'}); return; }
   let updates: Record<string, any>;
   try { updates = profileUpdates(request.body || {}, role === 'tutor'); } catch (error) { response.status(400).json({message: (error as Error).message}); return; }
   if (Buffer.byteLength(JSON.stringify({...snapshot.data(), ...updates})) > 900000) { response.status(400).json({message: 'Ảnh quá lớn, vui lòng chọn ảnh nhỏ hơn.'}); return; }
+  const tutorRef = db.collection('tutor_profiles').doc(uid);
+  const previous = role === 'tutor' ? await tutorRef.get() : undefined;
+  let teaching: Record<string, any> = {};
+  if (previous) {
+    try {
+      teaching = tutorChanges(request.body || {}, {...snapshot.data(), ...previous.data()});
+    } catch (error) {
+      response.status(400).json({message: (error as Error).message});
+      return;
+    }
+    if ('gender' in teaching) updates.gender = teaching.gender;
+  }
   if (updates.displayName !== undefined) await getAuth().updateUser(uid, {displayName: updates.displayName});
+  if ('province' in updates || 'ward' in updates) updates.coordinates = null;
   const batch = db.batch();
   batch.update(profile, {...updates, updatedAt: FieldValue.serverTimestamp(), updatedBy: request.firebaseUser!.uid});
-  if (role === 'tutor' && (await db.collection('tutor_profiles').doc(uid).get()).exists) {
-    const teaching = Object.fromEntries(Object.entries(updates).filter(([key]) => ['photoURL', 'dateOfBirth', 'address', 'subjects', 'grades', 'experience', 'bio'].includes(key)));
-    batch.set(db.collection('tutor_profiles').doc(uid), teaching, {merge: true});
+  if (previous) {
+    const shared = Object.fromEntries(Object.entries(updates).filter(([key]) => ['photoURL', 'dateOfBirth', 'address', 'province', 'ward', 'district', 'coordinates', 'subjects', 'grades', 'experience', 'bio'].includes(key)));
+    if (Object.keys(teaching).length || Object.keys(shared).length)
+      batch.set(tutorRef, {...shared, ...teaching, updatedAt: FieldValue.serverTimestamp()}, {merge: true});
   }
-  if (role === 'user' && (await db.collection('user_profiles').doc(uid).get()).exists) {
-    const personal = Object.fromEntries(Object.entries(updates).filter(([key]) => ['displayName', 'phoneNumber', 'photoURL', 'dateOfBirth', 'address', 'age'].includes(key)));
+  if (role === 'user' || 'province' in updates || 'ward' in updates || 'gender' in updates) {
+    const personal = Object.fromEntries(Object.entries(updates).filter(([key]) => ['displayName', 'phoneNumber', 'photoURL', 'dateOfBirth', 'gender', 'address', 'province', 'ward', 'district', 'coordinates', 'age'].includes(key)));
     batch.set(db.collection('user_profiles').doc(uid), personal, {merge: true});
   }
   await batch.commit();
-  const data = (await profile.get()).data()!;
-  response.json({id: uid, ...data, role: data.role === 'parent' ? 'user' : data.role, accountStatus: accountStatus(data)});
+  const saved = await profile.get();
+  if (!saved.exists) { response.status(404).json({message: 'Không tìm thấy tài khoản.'}); return; }
+  response.json(await withTutorProfile(serializeUser(saved as QueryDocumentSnapshot)));
 });
 
 router.get('/users/:role', ...requireAdmin, async (request, response) => {
@@ -146,7 +169,7 @@ router.get('/users/:role', ...requireAdmin, async (request, response) => {
     return;
   }
 
-  const snapshot = await tutors.where('role', 'in', role === 'user' ? ['user', 'parent'] : ['tutor']).get();
+  const snapshot = await tutors.where('role', 'in', role === 'user' ? learnerRoles : ['tutor']).get();
   response.json(await Promise.all(snapshot.docs.map(document => withTutorProfile(serializeUser(document)))));
 });
 
@@ -160,7 +183,7 @@ router.patch('/users/:uid/status', ...requireAdmin, async (request, response) =>
   const uid = String(request.params.uid);
   const user = tutors.doc(uid);
   const snapshot = await user.get();
-  if (!snapshot.exists || !['user', 'parent', 'tutor'].includes(snapshot.data()?.role)) {
+  if (!snapshot.exists || !adminListRole(snapshot.data()?.role)) {
     response.status(404).json({message: 'User profile not found'});
     return;
   }
@@ -326,7 +349,7 @@ router.get('/revenue', ...requireSuperAdmin, async (request, response) => {
   }
   response.json(summarizeRevenue(payments.map(p => {
     const contract = contracts.get(p.contractId);
-    return {amount: p.amount, status: p.status, timestamp: p.createdAt?.toMillis?.() ?? NaN, tutorId: p.tutorId || contract?.tutorId, tutorName: p.tutorName || contract?.tutorName};
+    return {amount: p.amount-(p.refunded||0), status: p.status, timestamp: p.createdAt?.toMillis?.() ?? NaN, tutorId: p.tutorId || contract?.tutorId, tutorName: p.tutorName || contract?.tutorName};
   }), range));
 });
 

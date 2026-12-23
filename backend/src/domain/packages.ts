@@ -12,13 +12,14 @@ export const PACKAGES = [
   { id: 'YEAR_1', label: '1 năm', months: 12 },
 ] as const;
 export const CONTRACT_STATUS: Record<string, string> = {
+  INVITED:'Đã trả buổi đầu · Chờ gia sư',
   VOID: 'Đã hủy đăng ký chưa thanh toán',
   WAIT_FIRST_PAYMENT: 'Chờ thanh toán buổi đầu',
   FIRST_SCHEDULED: 'Đã thanh toán · chờ học buổi đầu',
   AWAIT_DECISION: 'Chờ quyết định sau buổi đầu',
   WAIT_BALANCE: 'Chờ thanh toán phần còn lại',
   ACTIVE: 'Đã thanh toán đủ · đang học',
-  CANCELLED: 'Đã hủy sau buổi đầu',
+  CANCELLED: 'Đã hủy gói',
   COMPLETED: 'Đã hoàn thành',
 };
 export function packageQuote(

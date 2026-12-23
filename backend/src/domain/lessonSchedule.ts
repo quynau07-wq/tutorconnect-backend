@@ -1,3 +1,4 @@
+export const REVIEW_LEVELS = ['Nắm vững', 'Đạt yêu cầu', 'Cần luyện thêm', 'Cần hỗ trợ'] as const;
 export const LESSON_STATUS = {
   WAIT_PAYMENT: 'Chờ thanh toán buổi đầu',
   WAIT_DECISION: 'Chờ quyết định sau buổi đầu',
@@ -9,6 +10,8 @@ export const LESSON_STATUS = {
   CANCELLED: 'Đã hủy',
 } as const;
 export type ScheduledLesson = {
+  attendanceStatus?: 'REPORTED' | 'CONFIRMED' | 'DISPUTED' | 'REOPENED' | 'MAKEUP_SCHEDULED';
+  teachingPlan?: {title:string; content:string};
   id: string;
   contractId: string;
   lessonIndex: number;
@@ -48,13 +51,14 @@ export function contractLessons(
   data: Record<string, any>,
   now = new Date(),
 ): ScheduledLesson[] {
+  if (data.status === 'INVITED') return [];
   return (data.lessons || []).map(
     (
       lesson: { date: string; startTime: string; endTime: string },
       index: number,
     ) => {
       const firstDone =
-        index === 0 &&
+        index === 0 && !data.cancelledBeforeFirst &&
         (data.firstCompletedAt ||
           [
             'AWAIT_DECISION',
@@ -95,6 +99,8 @@ export function contractLessons(
         contractId,
         lessonIndex: index,
         ...lesson,
+        attendanceStatus: data.lessonRecords?.[index]?.attendance?.status,
+        teachingPlan: data.lessonRecords?.[index]?.teachingPlan,
         tutorId: data.tutorId,
         tutorName: data.tutorName || '',
         learnerId: data.learnerId || contractId,

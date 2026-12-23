@@ -4,12 +4,14 @@ import { db } from '../config/firebase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireAdmin } from '../middleware/admin.js';
 import { account } from './profile.js';
-import { contractLessons, weekBounds } from '../domain/lessonSchedule.js';
+import { contractLessons, weekBounds, REVIEW_LEVELS } from '../domain/lessonSchedule.js';
 import { validateSchedule, minutes } from '../domain/schedule.js';
 import { validDate } from '../domain/profiles.js';
 import { checkBooking, overlaps } from '../domain/bookingLocks.js';
 import { activity } from '../domain/activity.js';
 import { completionPatch } from '../domain/completeLesson.js';
+import { developmentPackage } from '../domain/developmentPackage.js';
+import { progressOf, type RoadmapLesson } from '../domain/roadmap.js';
 
 export const operationsRouter = Router();
 operationsRouter.use(requireAuth);
@@ -28,6 +30,11 @@ const text = (value: unknown, required = false) => {
 };
 async function owned(uid: string, id: string) {
   const user = await account(uid);
+  if (id.startsWith('dev_month_')) {
+    const preview = await developmentPackage(uid, undefined, user.role === 'tutor');
+    if (preview?.contract.id !== id) throw new Error('Không có quyền xem lớp thử nghiệm.');
+    return {user, data:preview.contract};
+  }
   const ref = db.collection('learning_contracts').doc(id);
   const data = (await ref.get()).data();
   if (!data || data[user.role === 'tutor' ? 'tutorId' : 'userId'] !== uid)
@@ -37,18 +44,47 @@ async function owned(uid: string, id: string) {
 operationsRouter.get('/students', async (req, res) => {
   const uid = req.firebaseUser!.uid;
   await account(uid, 'tutor');
-  const docs = await db
-    .collection('learning_contracts')
-    .where('tutorId', '==', uid)
-    .get();
+  const [docs, plans, preview] = await Promise.all([
+    db.collection('learning_contracts').where('tutorId','==',uid).get(),
+    db.collection('learning_roadmaps').where('tutorId','==',uid).get(),
+    developmentPackage(uid, undefined, true),
+  ]);
   const students = new Map<string, any>();
-  for (const doc of docs.docs) {
-    const data = doc.data();
-    if (data.status === 'VOID') continue;
+  const classes = docs.docs.map(doc => ({id:doc.id, data:doc.data()}));
+  if (preview) classes.push({id:preview.contract.id, data:preview.contract});
+  const byContract = new Map(classes.map(c=>[c.id,c.data]));
+  const priority = ['ACTIVE','PENDING_APPROVAL','DRAFT','COMPLETED'];
+  const selected = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
+  for (const doc of plans.docs) {
+    const p = doc.data();
+    const c = byContract.get(p.contractId);
+    if (!c || c.status === 'VOID' || c.learnerId !== p.learnerId || c.subject !== p.subject ||
+        (p.packageId && c.packageId !== p.packageId) || !priority.includes(p.status)) continue;
+    const previous = selected.get(p.contractId);
+    if (!previous || priority.indexOf(p.status) < priority.indexOf(previous.data().status)) selected.set(p.contractId,doc);
+  }
+  const summaries = new Map();
+  await Promise.all([...selected].map(async ([contractId,doc])=>{
+    const p = doc.data();
+    const snapshot = await db.collection('roadmap_lessons').where('roadmapId','==',doc.id).get();
+    const lessons = snapshot.docs.map(d=>d.data() as RoadmapLesson).sort((a,b)=>a.orderIndex-b.orderIndex);
+    summaries.set(contractId,{
+      id:doc.id, version:p.version ?? 0, revisionNote:p.revisionNote,
+      goal:p.targetGoal, status:p.status,...progressOf(lessons),
+      topics:lessons.map(l=>({title:l.title,description:l.description,status:l.status,estimatedSessions:l.estimatedSessions})),
+    });
+  }));
+  if (preview) summaries.set(preview.contract.id,{
+    goal:preview.roadmap.targetGoal, status:preview.roadmap.status,...progressOf(preview.lessons),
+    topics:preview.lessons.map(l=>({title:l.title, status:l.status, homework:l.homework?.title})),
+  });
+  for (const doc of classes) {
+    const data = doc.data;
+    if (['VOID','INVITED','WAIT_FIRST_PAYMENT'].includes(data.status)) continue;
     const id = data.learnerId || doc.id;
     const item = students.get(id) || {
       id,
-      name: data.learnerName,
+      name: data.learnerName || 'Học sinh',
       subjects: [],
       contracts: [],
       done: 0,
@@ -63,6 +99,9 @@ operationsRouter.get('/students', async (req, res) => {
     item.contracts.push({
       id: doc.id,
       packageLabel: data.packageLabel,
+      subject:data.subject,
+      plan:summaries.get(doc.id),
+      simulation:!!data.simulation,
       status: data.status,
       done,
       total,
@@ -92,22 +131,44 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
   const action = String(req.params.action);
   if (!/^\d+$/.test(String(req.params.index)) || !Number.isSafeInteger(index))
     throw new Error('Buổi học không hợp lệ.');
-  const ref = db.collection('learning_contracts').doc(id);
+  const simulation = id.startsWith('dev_month_');
+  const preview = simulation ? await developmentPackage(uid,undefined,user.role==='tutor') : undefined;
+  if (simulation && (!preview?.previewKey || preview.contract.id !== id ||
+      !['plan','report','confirm','journal','homework'].includes(action)))
+    throw new Error('Không thể thao tác trên buổi học thử nghiệm này.');
+  const ref = preview ? db.collection('dev_package_previews').doc(preview.previewKey!) : db.collection('learning_contracts').doc(id);
   await db.runTransaction(async tx => {
-    const data = (await tx.get(ref)).data();
+    const stored = (await tx.get(ref)).data();
+    const data = simulation ? stored?.contract : stored;
+    if (simulation && (!stored?.simulation || !data?.simulation || data.id !== id ||
+        data.learnerId !== preview?.contract.learnerId || data.userId !== preview?.contract.userId ||
+        data.tutorId !== preview?.contract.tutorId)) throw new Error('Gói thử nghiệm đã thay đổi.');
     if (
       !data ||
       data[user.role === 'tutor' ? 'tutorId' : 'userId'] !== uid ||
       !data.lessons?.[index]
     )
       throw new Error('Không có quyền thao tác buổi học.');
+    const learner = !simulation && data.learnerId
+      ? (await tx.get(db.collection('learners').doc(data.learnerId))).data() : undefined;
+    const linkedStudent = learner && learner.userId === data.userId && learner.status !== 'ARCHIVED'
+      ? learner.linkedStudentUid : undefined;
+    if (data.status === 'INVITED') throw Error('Gia sư chưa nhận lớp.');
     const lesson = contractLessons(id, data)[index];
     const records = { ...data.lessonRecords };
     const record = { ...records[index] };
     let title = '';
     let patch: Record<string, any> = {};
     let lock: (() => void) | undefined;
-    if (action === 'journal') {
+    if (action === 'plan') {
+      if (user.role !== 'tutor' || ['VOID','CANCELLED','WAIT_FIRST_PAYMENT'].includes(data.status) ||
+          lesson.status === 'CANCELLED') throw new Error('Chỉ gia sư phụ trách được chỉnh bài của gói đã đăng ký.');
+      const name = text(req.body.title, true);
+      if (name.length > 120) throw new Error('Tên bài học tối đa 120 ký tự.');
+      const content = text(req.body.content ?? '');
+      record.teachingPlan = {title:name, content};
+      title = 'Gia sư đã cập nhật nội dung buổi học';
+    } else if (action === 'journal') {
       if (
         user.role !== 'tutor' ||
         !['AWAIT_CONFIRMATION', 'COMPLETED'].includes(lesson.status)
@@ -121,7 +182,7 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
         nextGoal: text(req.body.nextGoal || ''),
         updatedAtMs: Date.now(),
       };
-      title = 'Gia sư đã cập nhật nhật ký và bài tập';
+      title = record.journal.homework ? 'Gia sư đã cập nhật nhật ký và bài tập' : 'Gia sư đã cập nhật nhật ký buổi học';
     } else if (action === 'homework') {
       if (user.role !== 'user' || !record.journal?.homework)
         throw new Error('Không có bài tập để cập nhật.');
@@ -143,11 +204,20 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
         throw new Error('Buổi học đang chờ trung tâm giải quyết.');
       if (record.attendance?.status === 'REOPENED')
         throw new Error('Cần thống nhất lịch học bù và dạy xong buổi mới trước khi báo hoàn thành.');
-      record.attendance = { status: 'REPORTED', reportedAtMs: Date.now() };
-      title = 'Gia sư báo đã dạy: vui lòng xác nhận buổi học';
+      const level = req.body?.level;
+      if (!REVIEW_LEVELS.includes(level)) throw new Error('Vui lòng chọn mức tiếp thu của học sinh.');
+      const comment = req.body?.comment;
+      if (typeof comment !== 'string' || !comment.trim() || comment.trim().length > 1000)
+        throw new Error('Vui lòng nhập nhận xét buổi học, tối đa 1.000 ký tự.');
+      record.attendance = { status: 'REPORTED', reportedAtMs: Date.now(),
+        review: {level,comment:comment.trim()} };
+      title = 'Gia sư đã gửi nhận xét. Vui lòng xem và xác nhận buổi học.';
     } else if (action === 'confirm' || action === 'dispute') {
+      // Parent onboarding can keep the original student account type.
+      const canConfirm = data.userId === uid && user.usageRole !== 'LINKED_STUDENT' &&
+        (user.role === 'user' || (user.role === 'student' && user.usageRole === 'PARENT'));
       if (
-        user.role !== 'user' ||
+        !canConfirm ||
         record.attendance?.status !== 'REPORTED' ||
         lesson.status !== 'AWAIT_CONFIRMATION'
       )
@@ -296,9 +366,22 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
           : 'Đề nghị đổi lịch đã bị từ chối';
     } else throw new Error('Thao tác không hợp lệ.');
     records[index] = record;
+    if (simulation) {
+      // Keep simulated attendance separate from real contracts, notifications and revenue.
+      tx.update(ref, {contract:{...data,...patch,lessonRecords:records}});
+      return;
+    }
     lock?.();
     tx.update(ref, { ...patch, lessonRecords: records });
     activity(tx, id, data, uid, title, index);
+    if (linkedStudent && linkedStudent !== uid && linkedStudent !== data.userId &&
+        (['report','confirm','journal'].includes(action) || title==='Lịch học đã được thay đổi')) {
+      tx.create(db.collection('notifications').doc(),{
+        uid:linkedStudent,contractId:id,lessonIndex:index,learnerId:data.learnerId,
+        title:action==='report'?'Gia sư đã gửi nhận xét buổi học':title,
+        target:'LessonDetail',kind:'EVENT',createdAtMs:Date.now(),read:false,pushed:false,
+      });
+    }
   });
   res.json({ ok: true });
 });

@@ -10,6 +10,7 @@ import {lessonScheduleRouter} from './routes/lessonSchedule.js';
 import {operationsRouter} from './routes/operations.js';
 import {notificationsRouter} from './routes/notifications.js';
 import {paymentsRouter} from './routes/payments.js';
+import {roadmapsRouter} from './routes/roadmaps.js';
 
 export const app = express();
 
@@ -18,7 +19,7 @@ app.use(cors());
 app.use(express.json({limit: '2mb'}));
 
 app.get('/health', (_request, response) => {
-  response.json({status: 'ok', service: 'tutorconnect-backend'});
+  response.json({status: 'ok', service: 'tutorconnect-backend', revision: process.env.RENDER_GIT_COMMIT?.slice(0, 8)});
 });
 
 app.use('/api/me', meRouter);
@@ -30,6 +31,7 @@ app.use('/api/payments', paymentsRouter);
 app.use('/api/schedule', lessonScheduleRouter);
 app.use('/api/operations', operationsRouter);
 app.use('/api/notifications', notificationsRouter);
+app.use('/api', roadmapsRouter);
 app.use((error: Error, _request: express.Request, response: express.Response, _next: express.NextFunction) => {
   response.status(400).json({message: error.message || 'Không thể thực hiện yêu cầu.'});
 });

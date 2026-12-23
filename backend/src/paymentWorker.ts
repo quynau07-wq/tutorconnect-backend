@@ -1,3 +1,4 @@
+import {refundTick} from './domain/refunds.js';
 import {db} from './config/firebase.js';
 import {zaloConfig} from './services/zalopay.js';
 import {refreshZaloPayment} from './domain/zalopayPayments.js';
@@ -23,7 +24,7 @@ export function startPaymentWorker() {
   const tick = async () => {
     if (running) return;
     running = true;
-    try { await paymentTick(); }
+    try { await paymentTick(); await refundTick(); }
     catch { console.error('Không thể đối soát ZaloPay; sẽ thử lại.'); }
     finally { running = false; }
   };

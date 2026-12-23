@@ -32,7 +32,7 @@ export const validateTutor = (draft: TutorDraft, verification: Verification, ste
   if (check(2) && (draft.subjects.some(value => !SUBJECTS.includes(value)) || draft.grades.some(value => !GRADES.includes(value)) || draft.levels.some(value => !['Tiểu học', 'THCS', 'THPT', 'Đại học', 'Luyện thi', 'Khác'].includes(value)))) return 'Môn, lớp hoặc cấp học không hợp lệ.';
   if (check(4) && draft.teachingModes.some(value => !['ONLINE', 'LEARNER_HOME', 'TUTOR_HOME'].includes(value))) return 'Hình thức giảng dạy không hợp lệ.';
   if (check(5) && !['HOUR', 'SESSION'].includes(draft.priceUnit)) return 'Đơn vị học phí không hợp lệ.';
-  if (check(4) && (!draft.teachingModes.length || (offline && (!draft.teachingAreas.trim() || !['3', '5', '10', '20'].includes(draft.travelRadius))))) return 'Vui lòng chọn hình thức và khu vực giảng dạy trực tiếp.';
+  if (check(4) && (!draft.teachingModes.length || (offline && (!draft.teachingAreas.trim() || !['3', '5', '10', '15', '20'].includes(draft.travelRadius))))) return 'Vui lòng chọn hình thức và khu vực giảng dạy trực tiếp.';
   if (check(5)) for (const price of [draft.teachingModes.includes('ONLINE') ? draft.onlinePrice : '0', offline ? draft.offlinePrice : '0']) if (!/^\d+$/.test(price) || !Number.isSafeInteger(Number(price))) return 'Học phí phải là số không âm, không được để trống.';
   if (check(6)) {
     if (!validDate(draft.availabilityStartDate) || draft.availabilityStartDate < new Date().toISOString().slice(0, 10)) return 'Vui lòng chọn ngày bắt đầu nhận dạy từ hôm nay trở đi.';
