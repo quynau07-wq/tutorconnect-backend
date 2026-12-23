@@ -7,6 +7,7 @@ import {db} from '../config/firebase.js';
 import {requireAdmin, requireSuperAdmin} from '../middleware/admin.js';
 import {tutorStatus} from './profile.js';
 import {tutorChanges} from '../domain/adminTutorEdit.js';
+import {rankings} from '../domain/rankings.js';
 import {revenueRange, summarizeRevenue} from '../domain/revenue.js';
 
 const router = Router();
@@ -324,6 +325,23 @@ router.delete('/staff/:uid', ...requireSuperAdmin, async (request, response) => 
   await getAuth().deleteUser(uid);
   await db.collection('adminProfiles').doc(uid).delete();
   response.status(204).send();
+});
+
+router.get('/rankings', ...requireSuperAdmin, async (req, res) => {
+  let range;
+  try {
+    if (req.query.period !== 'all') range = revenueRange(String(req.query.period || 'month'), String(req.query.from || ''), String(req.query.to || ''));
+  } catch (error) { res.status(400).json({message: (error as Error).message}); return; }
+  const read = async (collection: string, ...fields: string[]) => {
+    const snapshot = await db.collection(collection).select(...fields).get();
+    return snapshot.docs.map(d => ({...d.data(),id:d.id}));
+  };
+  const [users,contracts,payments] = await Promise.all([
+    read('users','displayName','email','role','usageRole','photoURL','avatarBase64','avatarUrl'),
+    read('learning_contracts','userId','tutorId','tutorName','learnerName','subject','groupId','createdAt','status','firstAmount','remainingAmount','reservationExpiresAtMs','decisionDeadlineMs','tutorConsent','simulation'),
+    read('payments','status','createdAt','userId','tutorId','contractId','amount','refunded','at','simulation'),
+  ]);
+  res.set('Cache-Control','private, no-store').json(rankings(users,contracts,payments,range));
 });
 
 router.get('/revenue', ...requireSuperAdmin, async (request, response) => {
