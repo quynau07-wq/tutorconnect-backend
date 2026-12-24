@@ -313,6 +313,18 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
       tx.update(ref, {contract:{...data,...patch,lessonRecords:records}});
       return;
     }
+    // A private, opaque invalidation signal. Keep the actual schedule behind
+    // the authenticated APIs. Write it atomically with the lesson and history.
+    if (action === 'change' || action === 'change-response') {
+      const recipients = new Set<string>([data.userId, data.tutorId]);
+      if (patch.lessons && linkedStudent) recipients.add(linkedStudent);
+      const scheduleRevision = randomUUID();
+      const accounts = await Promise.all([...recipients].map(userId =>
+        tx.get(db.collection('users').doc(userId))));
+      for (const recipient of accounts) {
+        if (recipient.exists) tx.update(recipient.ref, {scheduleRevision});
+      }
+    }
     lock?.();
     tx.update(ref, { ...patch, lessonRecords: records });
     activity(tx, id, data, uid, title, index);
