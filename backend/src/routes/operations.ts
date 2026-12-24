@@ -4,10 +4,11 @@ import { db } from '../config/firebase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireAdmin } from '../middleware/admin.js';
 import { account } from './profile.js';
-import { contractLessons, weekBounds, REVIEW_LEVELS } from '../domain/lessonSchedule.js';
+import { contractLessons, REVIEW_LEVELS } from '../domain/lessonSchedule.js';
 import { validateSchedule, minutes } from '../domain/schedule.js';
 import { validDate } from '../domain/profiles.js';
-import { checkBooking, overlaps } from '../domain/bookingLocks.js';
+import {planChange, signature, type LessonMove} from '../domain/reschedule.js';
+import { checkBooking } from '../domain/bookingLocks.js';
 import { activity } from '../domain/activity.js';
 import { completionPatch } from '../domain/completeLesson.js';
 import { developmentPackage } from '../domain/developmentPackage.js';
@@ -129,6 +130,7 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
   const id = String(req.params.id);
   const index = Number(req.params.index);
   const action = String(req.params.action);
+  const previewOnly = action === 'change-preview';
   if (!/^\d+$/.test(String(req.params.index)) || !Number.isSafeInteger(index))
     throw new Error('Buổi học không hợp lệ.');
   const simulation = id.startsWith('dev_month_');
@@ -137,7 +139,7 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
       !['plan','report','confirm','journal','homework'].includes(action)))
     throw new Error('Không thể thao tác trên buổi học thử nghiệm này.');
   const ref = preview ? db.collection('dev_package_previews').doc(preview.previewKey!) : db.collection('learning_contracts').doc(id);
-  await db.runTransaction(async tx => {
+  const result = await db.runTransaction(async tx => {
     const stored = (await tx.get(ref)).data();
     const data = simulation ? stored?.contract : stored;
     if (simulation && (!stored?.simulation || !data?.simulation || data.id !== id ||
@@ -238,7 +240,7 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
         };
         title = 'Buổi học có phản hồi cần trung tâm xử lý';
       }
-    } else if (action === 'change' || action === 'change-response') {
+    } else if (previewOnly || action === 'change' || action === 'change-response') {
       const tutor = uid === data.tutorId && user.role === 'tutor';
       const owner = uid === data.userId && ['user','student','parent'].includes(user.role);
       if ((!owner && !tutor) || user.usageRole === 'LINKED_STUDENT' ||
@@ -259,8 +261,8 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
       // A pending proposal never reserves a second slot. Repeat all checks under
       // the same two participant locks immediately before moving the lesson.
       if (!replying || decision === 'ACCEPT') {
-        if (!['ACTIVE','FIRST_SCHEDULED'].includes(data.status) ||
-            !['UPCOMING','AWAIT_CONFIRMATION'].includes(lesson.status) ||
+        if (!['ACTIVE','FIRST_SCHEDULED','AWAIT_DECISION','WAIT_BALANCE'].includes(data.status) ||
+            !['UPCOMING','AWAIT_CONFIRMATION','WAIT_DECISION','WAIT_BALANCE'].includes(lesson.status) ||
             ['REPORTED','DISPUTED','CONFIRMED'].includes(record.attendance?.status))
           throw new Error('Buổi học này không còn đủ điều kiện đổi lịch.');
         if (replying && ['date','startTime','endTime'].some(k => change.original?.[k] !== data.lessons[index][k]))
@@ -277,22 +279,36 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
           throw new Error('Lịch mới phải ở tương lai và giữ nguyên thời lượng buổi học.');
         if (proposed.date === lesson.date && proposed.startTime === lesson.startTime)
           throw new Error('Vui lòng chọn ngày hoặc giờ khác lịch hiện tại.');
-        const lessons = data.lessons.map((l:any,i:number) => i===index ? {...l,...proposed} : l);
-        if (lessons.some((l:any,i:number) => i!==index && overlaps(l,proposed)))
-          throw new Error('Trùng buổi khác trong gói.');
-        const week = weekBounds(proposed.date);
-        if (lessons.filter((l:any) => l.date >= week.start && l.date <= week.end).length > 2)
-          throw new Error('Không vượt quá 2 buổi/tuần trong cùng gói học.');
-        if (lessons.some((l:any,i:number) => i>0 && l.date+' '+l.startTime <= lessons[0].date+' '+lessons[0].startTime))
-          throw new Error('Buổi đầu phải trước các buổi còn lại.');
-        const commit = await checkBooking(tx,{...data,lessons:[proposed]},id);
+        const {lessons,moves} = planChange(id,data,index,proposed);
+        const plans = await tx.get(db.collection('learning_roadmaps').where('contractId','==',id));
+        for (const plan of plans.docs) {
+          const rows = await tx.get(db.collection('roadmap_lessons').where('roadmapId','==',plan.id));
+          if (rows.docs.some(d=>d.data().status==='COMPLETED' && moves.some(m=>m.index+1===d.data().orderIndex)))
+            throw Error('Không thể đổi buổi đã hoàn thành trong lộ trình.');
+        }
+        const expected = signature(moves);
+        const commit = await checkBooking(tx,{...data,lessons:moves.map(m=>m.after)},id);
+        if (previewOnly) return {moves,previewKey:expected};
+        if (replying && change.moves && signature(change.moves)!==expected)
+          throw Error('Các buổi liên quan đã thay đổi. Hãy từ chối và tạo đề nghị mới.');
+        if ((moves.length>1 || (!replying && req.body.previewKey!==undefined)) && req.body.previewKey!==expected)
+          throw Error('Vui lòng xem lại toàn bộ lịch mới trước khi xác nhận.');
         if (!replying) {
-          record.change = {id:randomUUID(),...proposed,reason:text(req.body.reason,true),
+          record.change = {id:randomUUID(),...proposed,moves,previewKey:expected,reason:text(req.body.reason,true),
             requestedBy:uid,status:'PENDING',createdAtMs:Date.now(),original:data.lessons[index]};
           title = 'Có đề nghị đổi lịch / học bù cần phản hồi';
         } else {
           lock = commit;
           patch.lessons = lessons;
+          for (const move of moves) {
+            if (move.index===index) continue;
+            const previous=records[move.index] || {};
+            records[move.index]={...previous,change:{
+              id:change.id, status:'ACCEPTED', requestedBy:change.requestedBy, requestedIndex:index,
+              respondedBy:uid, respondedAtMs:Date.now(), reason:change.reason,
+              original:move.before,...move.after,
+            }};
+          }
           if (record.attendance?.status === 'REOPENED') {
             record.attendanceHistory = [...(record.attendanceHistory || []), {...record.attendance}];
             record.attendance = {status:'MAKEUP_SCHEDULED', resolution:record.attendance.resolution, scheduledAtMs:Date.now()};
@@ -302,7 +318,11 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
       if (replying) {
         record.change = {...change, respondedAtMs:Date.now(), respondedBy:uid,
           status:decision==='ACCEPT' ? 'ACCEPTED' : decision==='WITHDRAW' ? 'WITHDRAWN' : 'REJECTED'};
-        patch.scheduleHistory = [...(data.scheduleHistory || []),{...record.change,lessonIndex:index}];
+        const {moves,previewKey,...event} = record.change;
+        const changes = moves?.map((m:LessonMove)=>({
+          ...event,lessonIndex:m.index,original:m.before,...m.after,requestedIndex:index,
+        })) ?? [{...event,lessonIndex:index}];
+        patch.scheduleHistory = [...(data.scheduleHistory || []),...changes];
         title = decision==='ACCEPT' ? 'Lịch học đã được thay đổi' :
           decision==='WITHDRAW' ? 'Đề nghị đổi lịch đã được rút lại' : 'Đề nghị đổi lịch đã bị từ chối';
       }
@@ -337,7 +357,7 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
       });
     }
   });
-  res.json({ ok: true });
+  res.json(result ?? { ok: true });
 });
 operationsRouter.get('/admin/classes', ...requireAdmin, async (_req, res) => {
   const docs = await db.collection('learning_contracts').get();

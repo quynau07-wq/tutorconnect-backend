@@ -93,12 +93,16 @@ roadmapsRouter.get('/roadmaps/:id', requireAuth, async (req, res) => {
   // One homework set and one current submission per lesson, keyed by lesson ID.
   const refs = lessons.flatMap(l => ['homework', 'homework_submissions'].map(name => db.collection(name).doc(l.id)));
   const docs = refs.length ? await db.getAll(...refs) : [];
+  const aligned=lessons.length===contract.lessons?.length && lessons.every((row,n)=>row.orderIndex===n+1 && row.estimatedSessions===1);
   res.json({...roadmap, tutorName: tutorName(contract), curriculum: learner.curriculum || learner.grade || '',
     ...permissions, canSubmit: permissions.canSubmit && !['PAUSED', 'COMPLETED'].includes(contract.status),
     ...progressOf(lessons), lessons: lessons.map((l, i) => {
       const homework = docs[i * 2].data();
       const submission = docs[i * 2 + 1].data();
-      return {...l, homework, submission: homework ? submission || {
+      const slot=contract.lessons?.[i];
+      const scheduledSlot=slot && aligned
+        ? {date:slot.date,startTime:slot.startTime,endTime:slot.endTime} : undefined;
+      return {...l, scheduledSlot, homework, submission: homework ? submission || {
         lessonId: l.id, status: 'NOT_SUBMITTED', submissionFiles: [], note: '',
       } : undefined};
     })});

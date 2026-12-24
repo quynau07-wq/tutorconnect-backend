@@ -34,7 +34,9 @@ lessonScheduleRouter.get('/', async (req, res) => {
     .filter(doc => !['VOID','INVITED'].includes(doc.data().status) && !(user.role==='tutor' && doc.data().status==='WAIT_FIRST_PAYMENT'))
     .flatMap(d => {
       const data=d.data();
-      const visible=contractLessons(d.id,data,now).filter(isScheduleVisibleLesson);
+      const planned = req.query.planned==='1' && !dependent && [data.tutorId,data.userId].includes(uid);
+      const visible=contractLessons(d.id,data,now).filter(l=>isScheduleVisibleLesson(l) ||
+        (planned && ['WAIT_DECISION','WAIT_BALANCE'].includes(l.status)));
       if(user.role==='tutor'&&!matched(data))return visible.map(l=>({...l,location:l.mode==='ONLINE'?'':area(l.location)}));
       if (!dependent) return visible;
       return visible.filter(l=>l.status!=='WAIT_PAYMENT').map(lesson=>{
@@ -74,7 +76,9 @@ lessonScheduleRouter.get('/:contractId/:index', async (req, res) => {
   )
     return res.status(404).json({ message: 'Không tìm thấy buổi học.' });
   const lesson = contractLessons(String(req.params.contractId), data)[Number(index)];
-  if (!lesson || (!isScheduleVisibleLesson(lesson) && !(user.role==='tutor' && lesson.status!=='CANCELLED')))
+  const planned = lesson && !linked && user.usageRole!=='LINKED_STUDENT' &&
+    ['WAIT_DECISION','WAIT_BALANCE'].includes(lesson.status);
+  if (!lesson || (!isScheduleVisibleLesson(lesson) && !planned && !(user.role==='tutor' && lesson.status!=='CANCELLED')))
     return res.status(404).json({ message: 'Không tìm thấy buổi học.' });
   const record=data.lessonRecords?.[lesson.lessonIndex];
   const topic = data.simulation && preview ? preview.lessons[lesson.lessonIndex] :

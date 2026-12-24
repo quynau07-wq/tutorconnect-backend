@@ -16,7 +16,7 @@ export type HomeworkSubmission = {
   submittedAt?: string; status: 'NOT_SUBMITTED' | 'SUBMITTED' | 'GRADED';
   score?: number; maxScore?: number; tutorFeedback?: string; gradedAt?: string;
 };
-export type LessonView = RoadmapLesson & {homework?: Homework; submission?: HomeworkSubmission};
+export type LessonView = RoadmapLesson & {scheduledSlot?:{date:string;startTime:string;endTime:string};homework?: Homework; submission?: HomeworkSubmission};
 export type Connection = {contractId: string; subject: string; tutorName: string};
 export type RoadmapSummary = LearningRoadmap & Connection & {
   curriculum: string; completedLessons: number; totalLessons: number; progress: number;
