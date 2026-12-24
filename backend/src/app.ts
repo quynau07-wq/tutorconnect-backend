@@ -1,3 +1,4 @@
+import {chatFiles} from './routes/chatAttachments.js';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -16,6 +17,7 @@ export const app = express();
 
 app.use(helmet());
 app.use(cors());
+app.use('/api/chat-files',chatFiles);
 app.use(express.json({limit: '2mb'}));
 
 app.get('/health', (_request, response) => {

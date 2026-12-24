@@ -29,13 +29,14 @@ export async function checkBooking(
           .collection('learning_contracts')
           .where('learnerId', '==', data.learnerId),
       )
-    : { docs: [] };
+    : data.userId ? await tx.get(db.collection('learning_contracts').where('userId','==',data.userId)) : {docs:[]};
   const others = new Map(
     [...tutor.docs, ...learner.docs].map(d => [d.id, d.data()]),
   );
   for (const [id, other] of others) {
     if (
       id === skipId ||
+      (other.status === 'WAIT_FIRST_PAYMENT' && other.reservationExpiresAtMs > 0 && other.reservationExpiresAtMs <= Date.now()) ||
       ['CANCELLED', 'COMPLETED', 'VOID'].includes(other.status)
     )
       continue;

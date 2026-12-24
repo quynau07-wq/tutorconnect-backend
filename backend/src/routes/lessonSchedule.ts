@@ -83,5 +83,5 @@ lessonScheduleRouter.get('/:contractId/:index', async (req, res) => {
       homework:record.journal?.homework ? {title:lesson.subject,instructions:record.journal.homework} : undefined,
     } : undefined;
   if(user.role==='tutor'&&!matched(data))lesson.location=lesson.mode==='ONLINE'?'':area(lesson.location);
-  res.json({ ...(matched(data)&&data.mode!=='ONLINE'&&{coordinates:data.coordinates?.accuracy==='ward'?undefined:data.coordinates,canNavigate:true}),lesson, role: user.role, topic, linked:!!linked, simulation:!!preview });
+  res.json({ ...(matched(data)&&data.mode!=='ONLINE'&&{coordinates:data.coordinates?.accuracy==='ward'?undefined:data.coordinates,canNavigate:true}),changePending:!linked && record?.change?.status==='PENDING', lesson, role: user.role, topic, linked:!!linked || user.usageRole==='LINKED_STUDENT', simulation:!!preview });
 });

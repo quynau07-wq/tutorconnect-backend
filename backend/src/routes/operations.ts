@@ -238,132 +238,74 @@ operationsRouter.post('/class/:id/lesson/:index/:action', async (req, res) => {
         };
         title = 'Buổi học có phản hồi cần trung tâm xử lý';
       }
-    } else if (action === 'change') {
-      if (
-        !['UPCOMING', 'AWAIT_CONFIRMATION'].includes(lesson.status) ||
-        record.attendance?.status === 'REPORTED' ||
-        record.attendance?.status === 'DISPUTED'
-      )
-        throw new Error(
-          'Không thể đổi buổi chưa kích hoạt, đang học hoặc chờ xác nhận hai phía.',
-        );
-      if (record.change?.status === 'PENDING')
-        throw new Error('Đã có đề nghị đang chờ.');
-      const proposed = {
-        date: text(req.body.date, true),
-        startTime: text(req.body.startTime, true),
-        endTime: text(req.body.endTime, true),
-      };
-      if (
-        !validDate(proposed.date) ||
-        validateSchedule([
-          {
-            dayOfWeek: 'MONDAY',
-            startTime: proposed.startTime,
-            endTime: proposed.endTime,
-          },
-        ]) ||
-        minutes(proposed.endTime) - minutes(proposed.startTime) !==
-          minutes(lesson.endTime) - minutes(lesson.startTime) ||
-        Date.parse(`${proposed.date}T${proposed.startTime}:00+07:00`) <=
-          Date.now()
-      )
-        throw new Error(
-          'Ngày giờ học bù phải ở tương lai và giữ nguyên thời lượng.',
-        );
-      record.change = {
-        id: randomUUID(),
-        ...proposed,
-        reason: text(req.body.reason, true),
-        requestedBy: uid,
-        status: 'PENDING',
-        createdAtMs: Date.now(),
-        original: data.lessons[index],
-      };
-      title = 'Có đề nghị đổi lịch / học bù cần phản hồi';
-    } else if (action === 'change-response') {
+    } else if (action === 'change' || action === 'change-response') {
+      const tutor = uid === data.tutorId && user.role === 'tutor';
+      const owner = uid === data.userId && ['user','student','parent'].includes(user.role);
+      if ((!owner && !tutor) || user.usageRole === 'LINKED_STUDENT' ||
+          uid === linkedStudent || data.userId === data.tutorId)
+        throw new Error('Chỉ gia sư và người đặt lớp được đổi lịch.');
+      const replying = action === 'change-response';
       const change = record.change;
-      if (
-        !change ||
-        change.status !== 'PENDING' ||
-        change.requestedBy === uid ||
-        change.id !== req.body.changeId ||
-        !['ACCEPT', 'REJECT'].includes(req.body.decision)
-      )
-        throw new Error(
-          'Đề nghị không hợp lệ hoặc không thuộc lượt phản hồi của bạn.',
-        );
-      if (req.body.decision === 'ACCEPT') {
-        if (!['UPCOMING', 'AWAIT_CONFIRMATION'].includes(lesson.status))
-          throw new Error('Trạng thái buổi học đã thay đổi.');
-        if (
-          Date.parse(`${change.date}T${change.startTime}:00+07:00`) <=
-          Date.now()
-        )
-          throw new Error(
-            'Lịch đề nghị đã qua. Vui lòng từ chối và tạo đề nghị mới.',
-          );
+      const decision = req.body.decision;
+      if (replying) {
+        const peer = tutor ? data.userId : data.tutorId;
+        if (change?.status !== 'PENDING' || change.id !== req.body.changeId ||
+            (decision === 'WITHDRAW' ? change.requestedBy !== uid :
+              !['ACCEPT','REJECT'].includes(decision) || change.requestedBy !== peer))
+          throw new Error('Đề nghị không hợp lệ hoặc không thuộc lượt phản hồi của bạn.');
+      } else if (change?.status === 'PENDING') {
+        throw new Error('Đã có đề nghị đang chờ.');
+      }
+      // A pending proposal never reserves a second slot. Repeat all checks under
+      // the same two participant locks immediately before moving the lesson.
+      if (!replying || decision === 'ACCEPT') {
+        if (!['ACTIVE','FIRST_SCHEDULED'].includes(data.status) ||
+            !['UPCOMING','AWAIT_CONFIRMATION'].includes(lesson.status) ||
+            ['REPORTED','DISPUTED','CONFIRMED'].includes(record.attendance?.status))
+          throw new Error('Buổi học này không còn đủ điều kiện đổi lịch.');
+        if (replying && ['date','startTime','endTime'].some(k => change.original?.[k] !== data.lessons[index][k]))
+          throw new Error('Lịch gốc đã thay đổi. Vui lòng từ chối và tạo đề nghị mới.');
+        const source = replying ? change : req.body;
         const proposed = {
-          date: change.date,
-          startTime: change.startTime,
-          endTime: change.endTime,
+          date: text(source.date,true),
+          startTime: text(source.startTime,true),
+          endTime: text(source.endTime,true),
         };
-        const lessons = data.lessons.map((l: any, i: number) =>
-          i === index ? proposed : l,
-        );
-        if (
-          lessons.some(
-            (l: any, i: number) => i !== index && overlaps(l, proposed),
-          )
-        )
+        if (!validDate(proposed.date) || validateSchedule([{...proposed,dayOfWeek:'MONDAY'}]) ||
+            minutes(proposed.endTime)-minutes(proposed.startTime) !== minutes(lesson.endTime)-minutes(lesson.startTime) ||
+            Date.parse(proposed.date+'T'+proposed.startTime+':00+07:00') <= Date.now())
+          throw new Error('Lịch mới phải ở tương lai và giữ nguyên thời lượng buổi học.');
+        if (proposed.date === lesson.date && proposed.startTime === lesson.startTime)
+          throw new Error('Vui lòng chọn ngày hoặc giờ khác lịch hiện tại.');
+        const lessons = data.lessons.map((l:any,i:number) => i===index ? {...l,...proposed} : l);
+        if (lessons.some((l:any,i:number) => i!==index && overlaps(l,proposed)))
           throw new Error('Trùng buổi khác trong gói.');
-        const week = weekBounds(change.date);
-        if (
-          lessons.filter((l: any) => l.date >= week.start && l.date <= week.end)
-            .length > 2
-        )
-          throw new Error('Không vượt quá 2 buổi/tuần.');
-        if (
-          index > 0 &&
-          `${proposed.date} ${proposed.startTime}` <=
-            `${lessons[0].date} ${lessons[0].startTime}`
-        )
-          throw new Error('Buổi còn lại phải sau buổi đầu.');
-        if (
-          index === 0 &&
-          lessons.some(
-            (l: any, i: number) =>
-              i > 0 &&
-              `${l.date} ${l.startTime}` <=
-                `${proposed.date} ${proposed.startTime}`,
-          )
-        )
+        const week = weekBounds(proposed.date);
+        if (lessons.filter((l:any) => l.date >= week.start && l.date <= week.end).length > 2)
+          throw new Error('Không vượt quá 2 buổi/tuần trong cùng gói học.');
+        if (lessons.some((l:any,i:number) => i>0 && l.date+' '+l.startTime <= lessons[0].date+' '+lessons[0].startTime))
           throw new Error('Buổi đầu phải trước các buổi còn lại.');
-        lock = await checkBooking(tx, { ...data, lessons }, id);
-        patch.lessons = lessons;
-        if (record.attendance?.status === 'REOPENED') {
-          record.attendanceHistory = [...(record.attendanceHistory || []), {...record.attendance}];
-          record.attendance = {
-            status: 'MAKEUP_SCHEDULED',
-            resolution: record.attendance.resolution,
-            scheduledAtMs: Date.now(),
-          };
+        const commit = await checkBooking(tx,{...data,lessons:[proposed]},id);
+        if (!replying) {
+          record.change = {id:randomUUID(),...proposed,reason:text(req.body.reason,true),
+            requestedBy:uid,status:'PENDING',createdAtMs:Date.now(),original:data.lessons[index]};
+          title = 'Có đề nghị đổi lịch / học bù cần phản hồi';
+        } else {
+          lock = commit;
+          patch.lessons = lessons;
+          if (record.attendance?.status === 'REOPENED') {
+            record.attendanceHistory = [...(record.attendanceHistory || []), {...record.attendance}];
+            record.attendance = {status:'MAKEUP_SCHEDULED', resolution:record.attendance.resolution, scheduledAtMs:Date.now()};
+          }
         }
       }
-      record.change = {
-        ...change,
-        status: req.body.decision === 'ACCEPT' ? 'ACCEPTED' : 'REJECTED',
-        respondedAtMs: Date.now(),
-        respondedBy: uid,
-      };
-      patch.scheduleHistory = [
-        ...(data.scheduleHistory || []),
-        { ...record.change, lessonIndex: index },
-      ];
-      title =
-        req.body.decision === 'ACCEPT'
-          ? 'Lịch học đã được thay đổi'
-          : 'Đề nghị đổi lịch đã bị từ chối';
+      if (replying) {
+        record.change = {...change, respondedAtMs:Date.now(), respondedBy:uid,
+          status:decision==='ACCEPT' ? 'ACCEPTED' : decision==='WITHDRAW' ? 'WITHDRAWN' : 'REJECTED'};
+        patch.scheduleHistory = [...(data.scheduleHistory || []),{...record.change,lessonIndex:index}];
+        title = decision==='ACCEPT' ? 'Lịch học đã được thay đổi' :
+          decision==='WITHDRAW' ? 'Đề nghị đổi lịch đã được rút lại' : 'Đề nghị đổi lịch đã bị từ chối';
+      }
     } else throw new Error('Thao tác không hợp lệ.');
     records[index] = record;
     if (simulation) {
