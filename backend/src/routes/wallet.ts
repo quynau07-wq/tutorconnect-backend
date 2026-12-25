@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { db } from '../config/firebase.js';
 import { account } from './profile.js';
-import { requireSuperAdmin } from '../middleware/admin.js';
+import { requireFinanceAdmin } from '../middleware/admin.js';
 import { balance, readWallet, walletRef, summary } from '../domain/wallet.js';
 import {
   requestRefund,
@@ -42,7 +42,7 @@ async function history(uid?: string) {
     })),
   };
 }
-walletRouter.get('/admin', ...requireSuperAdmin, async (_req, res) => {
+walletRouter.get('/admin', ...requireFinanceAdmin, async (_req, res) => {
   const data = await history();
   const orders = await load('payment_orders');
   const users = new Map<string, string>();
@@ -79,7 +79,7 @@ walletRouter.get('/admin', ...requireSuperAdmin, async (_req, res) => {
     })),
   });
 });
-walletRouter.post('/admin/:id', ...requireSuperAdmin, async (req, res) => {
+walletRouter.post('/admin/:id', ...requireFinanceAdmin, async (req, res) => {
   const id = String(req.params.id);
   if (req.body.action === 'CHECK') await reconcileRefund(id);
   else

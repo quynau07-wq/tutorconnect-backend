@@ -4,7 +4,7 @@ import {FieldValue} from 'firebase-admin/firestore';
 import type {QueryDocumentSnapshot} from 'firebase-admin/firestore';
 import {getAuth} from 'firebase-admin/auth';
 import {db} from '../config/firebase.js';
-import {requireAdmin, requireSuperAdmin} from '../middleware/admin.js';
+import {requireAdmin, requireSuperAdmin, requireFinanceAdmin, isStaffRole, configuredAdmin} from '../middleware/admin.js';
 import {tutorStatus} from './profile.js';
 import {tutorChanges} from '../domain/adminTutorEdit.js';
 import {rankings} from '../domain/rankings.js';
@@ -70,6 +70,10 @@ router.post('/users/:role', ...requireAdmin, async (request, response) => {
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof body.password !== 'string' || body.password.length < 8) {
     response.status(400).json({message: 'Email không hợp lệ hoặc mật khẩu ít hơn 8 ký tự.'}); return;
+  }
+  if (configuredAdmin(email)) {
+    response.status(409).json({message: 'Email này đã được cấu hình quyền quản trị.'});
+    return;
   }
   let profile: Record<string, any>;
   try {
@@ -257,28 +261,34 @@ router.patch('/tutors/:uid/status', ...requireAdmin, async (request, response) =
 });
 
 router.get('/staff', ...requireSuperAdmin, async (_request, response) => {
-  const snapshot = await db.collection('adminProfiles').where('role', '==', 'admin').get();
-  response.json(snapshot.docs.map(document => ({id: document.id, ...document.data(), role: 'admin', accountStatus: accountStatus(document.data())})));
+  const snapshot = await db.collection('adminProfiles').where('role', 'in', ['admin', 'finance_admin']).get();
+  response.json(snapshot.docs.filter(d => !configuredAdmin(d.data().email || '')).map(document => ({...document.data(), id: document.id, accountStatus: accountStatus(document.data())})));
 });
 
 router.post('/staff', ...requireSuperAdmin, async (request, response) => {
   const {email, password, displayName, phoneNumber, dateOfBirth, age, address, documentBase64} = request.body || {};
-  if (!email || !password || !displayName) {
-    response.status(400).json({message: 'Email, password and displayName are required'});
+  const {role = 'admin'} = request.body || {};
+  if (!isStaffRole(role)) { response.status(400).json({message: 'Vai trò không hợp lệ.'}); return; }
+  if (typeof email !== 'string' || !email.trim() || !password || !displayName) {
+    response.status(400).json({message: 'Vui lòng nhập email, mật khẩu và họ tên.'});
     return;
   }
   if (typeof password !== 'string' || password.length < 8) {
-    response.status(400).json({message: 'Password must contain at least 8 characters'});
+    response.status(400).json({message: 'Mật khẩu phải có ít nhất 8 ký tự.'});
     return;
   }
 
   try { profileUpdates(request.body || {}, false); } catch (error) { response.status(400).json({message: (error as Error).message}); return; }
   const parsedAge = age === undefined || age === null || age === '' ? null : Number(age);
   if (age !== undefined && age !== null && age !== '' && Number.isNaN(parsedAge)) {
-    response.status(400).json({message: 'Age must be a valid number'});
+    response.status(400).json({message: 'Tuổi không hợp lệ.'});
     return;
   }
 
+  if (configuredAdmin(email)) {
+    response.status(409).json({message: 'Email này đã được cấu hình quyền riêng trên máy chủ.'});
+    return;
+  }
   const contactPhone = typeof phoneNumber === 'string' ? phoneNumber.trim().replace(/[\s().-]/g, '') : '';
   const authPhone = contactPhone.startsWith('0') ? `+84${contactPhone.slice(1)}` : contactPhone;
   if (authPhone && !/^\+[1-9]\d{7,14}$/.test(authPhone)) {
@@ -295,7 +305,7 @@ router.post('/staff', ...requireSuperAdmin, async (request, response) => {
     age: parsedAge ?? null,
     address: typeof address === 'string' && address.trim() ? address.trim() : null,
     documentBase64: documentBase64 || null,
-    role: 'admin',
+    role,
     accountStatus: 'active',
     createdAt: FieldValue.serverTimestamp(),
   });
@@ -303,31 +313,29 @@ router.post('/staff', ...requireSuperAdmin, async (request, response) => {
 });
 
 router.patch('/staff/:uid', ...requireSuperAdmin, async (request, response) => {
-  const {disabled} = request.body || {};
+  const {disabled, role} = request.body || {};
+  if (role !== undefined && !isStaffRole(role)) {
+    response.status(400).json({message: 'Vai trò không hợp lệ.'});
+    return;
+  }
   let updates: Record<string, any>;
   try { updates = profileUpdates(request.body || {}, false); } catch (error) { response.status(400).json({message: (error as Error).message}); return; }
   const {displayName} = updates;
-  if (disabled !== undefined && typeof disabled !== 'boolean') { response.status(400).json({message: 'Invalid disabled value'}); return; }
+  if (disabled !== undefined && typeof disabled !== 'boolean') { response.status(400).json({message: 'Trạng thái khóa không hợp lệ.'}); return; }
   const uid = String(request.params.uid);
   const profile = db.collection('adminProfiles').doc(uid);
-  if (!(await profile.get()).exists) {
-    response.status(404).json({message: 'Staff admin not found'});
+  const current = (await profile.get()).data();
+  if (!current || !isStaffRole(current.role) || configuredAdmin(current.email || '') || uid === request.firebaseUser!.uid) {
+    response.status(404).json({message: 'Không thể chỉnh sửa tài khoản này.'});
     return;
   }
   if (displayName !== undefined) await getAuth().updateUser(uid, {displayName});
   if (disabled !== undefined) await getAuth().updateUser(uid, {disabled});
-  await profile.update({...updates, ...(disabled !== undefined && {disabled, accountStatus: disabled ? 'locked' : 'active'}), updatedAt: FieldValue.serverTimestamp()});
+  await profile.update({...updates, ...(role !== undefined && {role}), ...(disabled !== undefined && {disabled, accountStatus: disabled ? 'locked' : 'active'}), updatedAt: FieldValue.serverTimestamp()});
   response.json({id: uid, ...(await profile.get()).data()});
 });
 
-router.delete('/staff/:uid', ...requireSuperAdmin, async (request, response) => {
-  const uid = String(request.params.uid);
-  await getAuth().deleteUser(uid);
-  await db.collection('adminProfiles').doc(uid).delete();
-  response.status(204).send();
-});
-
-router.get('/rankings', ...requireSuperAdmin, async (req, res) => {
+router.get('/rankings', ...requireFinanceAdmin, async (req, res) => {
   let range;
   try {
     if (req.query.period !== 'all') range = revenueRange(String(req.query.period || 'month'), String(req.query.from || ''), String(req.query.to || ''));
@@ -344,7 +352,7 @@ router.get('/rankings', ...requireSuperAdmin, async (req, res) => {
   res.set('Cache-Control','private, no-store').json(rankings(users,contracts,payments,range));
 });
 
-router.get('/revenue', ...requireSuperAdmin, async (request, response) => {
+router.get('/revenue', ...requireFinanceAdmin, async (request, response) => {
   let range;
   try {
     range = revenueRange(typeof request.query.period === 'string' ? request.query.period : 'month', typeof request.query.from === 'string' ? request.query.from : undefined, typeof request.query.to === 'string' ? request.query.to : undefined);
