@@ -11,5 +11,8 @@ export function resolvePersonalProfile(user: Record<string, any>, personal: Reco
   // Older accounts may only have a tutor profile. Prefer the most recently saved
   // shared fields, while keeping identity/contact fields owned by users.
   const sources = updatedAt(tutor) > updatedAt(personal) ? [personal, tutor] : [tutor, personal];
-  return {...user, ...personalFields(sources[0]), ...personalFields(sources[1])};
+  // Admin edits can update users and tutor_profiles without advancing the profile timestamps.
+  const sharedPhoto = updatedAt(tutor) === updatedAt(personal) && user.photoURL === tutor.photoURL
+    && typeof tutor.photoURL === 'string' ? {photoURL: tutor.photoURL} : {};
+  return {...user, ...personalFields(sources[0]), ...personalFields(sources[1]), ...sharedPhoto};
 }

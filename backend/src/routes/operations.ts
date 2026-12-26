@@ -110,6 +110,27 @@ operationsRouter.get('/students', async (req, res) => {
     });
     students.set(id, item);
   }
+  // Only fetch photos for current students whose profile belongs to the contracting account.
+  const owners = new Map<string, string>();
+  for (const {data} of classes) {
+    const id = data.learnerId;
+    if (typeof id === 'string' && id && !id.includes('/') && data.userId && students.has(id) &&
+        ['FIRST_SCHEDULED', 'ACTIVE', 'AWAIT_DECISION', 'WAIT_BALANCE', 'PAUSED'].includes(data.status)) {
+      owners.set(id, data.userId);
+    }
+  }
+  if (owners.size) {
+    const refs = [...owners.keys()].map(id => db.collection('learners').doc(id));
+    const profiles = await db.getAll(...refs, {fieldMask: ['userId', 'status', 'interests.photo']});
+    for (const doc of profiles) {
+      const learner = doc.data();
+      const photo = learner?.interests?.photo;
+      if (learner && learner.userId === owners.get(doc.id) && learner.status !== 'ARCHIVED' &&
+          typeof photo === 'string' && photo.length <= 180000 && /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(photo)) {
+        students.get(doc.id).photo = photo;
+      }
+    }
+  }
   res.json([...students.values()]);
 });
 operationsRouter.get('/class/:id', async (req, res) => {
