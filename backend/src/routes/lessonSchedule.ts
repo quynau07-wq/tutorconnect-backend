@@ -1,3 +1,4 @@
+import {contactPhotos} from '../domain/contactPhotos.js';
 import {matched,area} from '../domain/geo.js';
 import { Router } from 'express';
 import { developmentPackage } from '../domain/developmentPackage.js';
@@ -52,7 +53,11 @@ lessonScheduleRouter.get('/', async (req, res) => {
       (a, b) =>
         `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`) || a.id.localeCompare(b.id),
     );
-  res.json({ role: user.role, today: vietnamToday(now), lessons });
+  const visibleIds = new Set(lessons.map(lesson => lesson.contractId));
+  const photos = req.query.photos === '1' ? await contactPhotos(
+    docs.filter(d => visibleIds.has(d.id)).map(d => ({id:d.id,data:d.data()})), user.role === 'tutor',
+  ) : {};
+  res.json({ role: user.role, today: vietnamToday(now), lessons, ...photos });
 });
 lessonScheduleRouter.get('/:contractId/:index', async (req, res) => {
   const uid = req.firebaseUser!.uid;
@@ -87,5 +92,7 @@ lessonScheduleRouter.get('/:contractId/:index', async (req, res) => {
       homework:record.journal?.homework ? {title:lesson.subject,instructions:record.journal.homework} : undefined,
     } : undefined;
   if(user.role==='tutor'&&!matched(data))lesson.location=lesson.mode==='ONLINE'?'':area(lesson.location);
-  res.json({ ...(matched(data)&&data.mode!=='ONLINE'&&{coordinates:data.coordinates?.accuracy==='ward'?undefined:data.coordinates,canNavigate:true}),changePending:!linked && record?.change?.status==='PENDING', lesson, role: user.role, topic, linked:!!linked || user.usageRole==='LINKED_STUDENT', simulation:!!preview });
+  const photos = req.query.photos === '1' && !preview
+    ? await contactPhotos([{id:contractId,data}],user.role === 'tutor') : {};
+  res.json({ ...photos, ...(matched(data)&&data.mode!=='ONLINE'&&{coordinates:data.coordinates?.accuracy==='ward'?undefined:data.coordinates,canNavigate:true}),changePending:!linked && record?.change?.status==='PENDING', lesson, role: user.role, topic, linked:!!linked || user.usageRole==='LINKED_STUDENT', simulation:!!preview });
 });

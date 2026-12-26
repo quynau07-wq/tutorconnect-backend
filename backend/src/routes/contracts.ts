@@ -1,3 +1,4 @@
+import {contactPhotos} from '../domain/contactPhotos.js';
 import {walletRouter} from './wallet.js';
 import {walletRef} from '../domain/wallet.js';
 import { enroll } from '../domain/enrollment.js';
@@ -72,7 +73,8 @@ contractsRouter.get('/', async (req, res) => {
         contracts.push({...present(d.id,row,true), linked:true, learnerId:learner.id});
       }
     }
-    res.json({contracts,rejectionCount:0});
+    res.json({contracts,rejectionCount:0, ...(req.query.photos === '1' &&
+      await contactPhotos(contracts.map(c => ({id:c.id,data:c})), false))});
     return;
   }
   const docs = await db
@@ -124,6 +126,7 @@ contractsRouter.get('/', async (req, res) => {
   }
   res.json({
     contracts,
+    ...(req.query.photos === '1' && await contactPhotos(docs.docs.map(d => ({id:d.id,data:d.data()})), tutor)),
     walletBalance:tutor?0:((await walletRef(uid).get()).data()?.balance||0),
     paymentProvider: process.env.PAYMENT_PROVIDER || 'zalopay',
     rejectionCount: contracts.filter((c: any) => c.status === 'CANCELLED' && !['DECLINED','EXPIRED'].includes(c.tutorConsent)).length,

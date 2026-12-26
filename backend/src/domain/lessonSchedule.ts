@@ -19,6 +19,7 @@ export type ScheduledLesson = {
   startTime: string;
   endTime: string;
   tutorId: string;
+  contactPhoto?: string;
   tutorName: string;
   learnerId: string;
   learnerName: string;
