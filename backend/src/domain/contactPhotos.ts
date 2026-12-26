@@ -10,9 +10,15 @@ export async function contactPhotos(rows: Row[], tutor: boolean) {
     const c = row.data;
     const id = tutor ? c.learnerId : c.tutorId;
     if (typeof id !== 'string' || !id || id.includes('/')) continue;
-    if (tutor && (!matched(c) || !c.userId)) continue;
+    if (tutor && (!c.userId || (!matched(c) && c.status !== 'CANCELLED'))) continue;
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id)!.push(row);
+  }
+  // A closed row can reuse an authorized class photo, but cannot grant access on its own.
+  if (tutor) {
+    for (const [id, group] of groups) {
+      if (!group.some(row => matched(row.data))) groups.delete(id);
+    }
   }
   if (!groups.size) return {};
   const collection = db.collection(tutor ? 'learners' : 'users');
@@ -27,7 +33,9 @@ export async function contactPhotos(rows: Row[], tutor: boolean) {
       if (typeof uri !== 'string' || !uri || uri.length > 800000) continue;
       if (tutor && !/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(uri)) continue;
       const ids = groups.get(doc.id)!.filter(r => !tutor || r.data.userId === p.userId).map(r => r.id);
-      if (ids.length) photos.push({ids, uri});
+      if (ids.length && (!tutor || groups.get(doc.id)!.some(r => r.data.userId === p.userId && matched(r.data)))) {
+        photos.push({ids, uri});
+      }
     }
   } catch {
     console.warn('Không tải được ảnh đại diện cho lớp học.');
